@@ -389,19 +389,39 @@ model::EPAOpProvideDispensationERPInputParameters Epa4AllTransformer::transformM
 void Epa4AllTransformer::patchTransformedAtcMedication(model::NumberAsStringParserDocument& document,
                                                        const std::string& patchVersion)
 {
+    patchTransformedAtcMedication(document, document, patchVersion);
+    // patch all Medication.contained[*]:Medication
+    const rapidjson::Pointer containedPtr{"/contained"};
+    const rapidjson::Pointer resourceTypePtr{"/resourceType"};
+    if (auto* containedArray = containedPtr.Get(document); containedArray && containedArray->IsArray())
+    {
+        for (auto& containedItem : containedArray->GetArray())
+        {
+            if (model::NumberAsStringParserDocument::getOptionalStringValue(containedItem, resourceTypePtr) ==
+                "Medication")
+            {
+                patchTransformedAtcMedication(document, containedItem, patchVersion);
+            }
+        }
+    }
+}
+
+void Epa4AllTransformer::patchTransformedAtcMedication(model::NumberAsStringParserDocument& document,
+                                                       rapidjson::Value& medication, const std::string& patchVersion)
+{
     // patch all Medication.code.coding[*].version if .system=="http://fhir.de/CodeSystem/bfarm/atc"
     const rapidjson::Pointer codeCodingPtr{"/code/coding"};
     const rapidjson::Pointer codingPtr{"/coding"};
     const rapidjson::Pointer ingredientPtr{"/ingredient"};
     const rapidjson::Pointer itemCodeableConceptPtr{"/itemCodeableConcept"};
-    auto* coding = codeCodingPtr.Get(document);
+    auto* coding = codeCodingPtr.Get(medication);
     if (coding && coding->IsArray())
     {
         patchTransformedAtcMedicationCoding(document, *coding, patchVersion);
     }
 
     // patch all Medication.ingredient[*].itemCodeableConcept.coding[*].version if .system=="http://fhir.de/CodeSystem/bfarm/atc"
-    auto* ingredient = ingredientPtr.Get(document);
+    auto* ingredient = ingredientPtr.Get(medication);
     if (ingredient && ingredient->IsArray())
     {
         for (auto& ingredientEntry : ingredient->GetArray())

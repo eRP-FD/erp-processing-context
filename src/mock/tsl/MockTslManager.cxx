@@ -78,7 +78,7 @@ std::shared_ptr<TslManager> MockTslManager::createMockTslManager(std::shared_ptr
     requestSender->setOcspUrlRequestHandler("http://ocsp.test.ibm.de/",
                                             {{arztQes, subCA1, MockOcsp::CertificateOcspTestMode::SUCCESS},
                                              {apothekerQes, subCA1, MockOcsp::CertificateOcspTestMode::SUCCESS}},
-                                            ocspCertificate, ocspPrivateKey);
+                                            ocspCertificate, ocspPrivateKey, true);
 
     const auto nonQesSmcbCert = Certificate::fromPem(FileHelper::readFileAsString(pkiPath / "../tsl/X509Certificate/nonQesSmcb.pem"));
     const auto nonQesSmcbIssuer = Certificate::fromBinaryDer(

@@ -108,14 +108,19 @@ void UrlRequestSenderMock::setResponse(const std::string& url, const std::string
 
 void UrlRequestSenderMock::setOcspUrlRequestHandler(
     const std::string& url, const std::vector<MockOcsp::CertificatePair>& ocspResponderKnownCertificateCaPairs,
-    const Certificate& defaultOcspCertificate, shared_EVP_PKEY defaultOcspPrivateKey)
+    const Certificate& defaultOcspCertificate, shared_EVP_PKEY defaultOcspPrivateKey, bool useDelegatedResponders)
 {
     setUrlHandler(url,
                   [ocspResponderKnownCertificateCaPairs, ocspCertificate = defaultOcspCertificate,
-                   ocspPrivateKey = std::move(defaultOcspPrivateKey)](const std::string& request) mutable -> ClientResponse {
-                      const std::string responseBody = MockOcsp::create(request, ocspResponderKnownCertificateCaPairs,
-                                                                        ocspCertificate, ocspPrivateKey)
-                                                           .toDer();
+                   ocspPrivateKey = std::move(defaultOcspPrivateKey),
+                   useDelegatedResponders](const std::string& request) mutable -> ClientResponse {
+                      const std::string responseBody =
+                          (useDelegatedResponders
+                               ? MockOcsp::createWithDelegatedResponder(
+                                     request, ocspResponderKnownCertificateCaPairs, ocspCertificate, ocspPrivateKey)
+                               : MockOcsp::create(request, ocspResponderKnownCertificateCaPairs, ocspCertificate,
+                                                  ocspPrivateKey))
+                              .toDer();
 
                       Header header;
                       header.setStatus(HttpStatus::OK);

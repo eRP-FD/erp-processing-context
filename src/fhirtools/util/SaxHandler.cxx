@@ -86,10 +86,6 @@ void failMaybeWithDiagnostics(const std::string& message, const xmlError* error)
     ErpFail(HttpStatus::BadRequest, message);
 }
 
-void genericSuppressingErrorCallback(void*, const char*, ...)
-{
-}
-
 }// anonymous namespace
 
 // the whole purpose of this class is to hide all the ugly pointer-arithmetics so we disable these checks for it
@@ -244,6 +240,8 @@ void SaxHandler::parseStringViewInternal(xmlSAXHandler& handler, const std::stri
                                       xmlFreeParserCtxt(ptr);
                                   });
     Expect(mContext != nullptr, "Could not create xmlParserCtxtPtr");
+    // Context local error handler: takes precedence over the SAX error callbacks and the global handlers.
+    xmlCtxtSetErrorHandler(mContext.get(), structuredErrorCallback, this);
 
     BEGIN_NO_DEPRECATED_WARNINGS
     {// from xmlCtxtInitializeLate
@@ -268,14 +266,15 @@ void SaxHandler::parseStringViewInternal(xmlSAXHandler& handler, const std::stri
     }
 
     mContext->sax = &handler;
-    auto oldEntityLoader = xmlGetExternalEntityLoader();
     xmlCtxtUseOptions(mContext.get(), XML_PARSE_NOENT);
-    xmlSetExternalEntityLoader([](const char* /*URL*/, const char* /*ID*/, xmlParserCtxtPtr /*ctxt*/) -> xmlParserInputPtr {
-        return nullptr;
-    });
-    // structuredErrorFunc may take priority, so reset it and install our own error callback
-    xmlSetStructuredErrorFunc(this, structuredErrorCallback);
-    xmlSetGenericErrorFunc(nullptr, genericSuppressingErrorCallback);
+    xmlCtxtSetResourceLoader(
+        mContext.get(),
+        [](void*, const char*, const char*, xmlResourceType, xmlParserInputFlags,
+           xmlParserInput** out) -> xmlParserErrors {
+            *out = nullptr;
+            return XML_ERR_OK;
+        },
+        nullptr);
 
     int parseResult = 0;
     try
@@ -291,7 +290,6 @@ void SaxHandler::parseStringViewInternal(xmlSAXHandler& handler, const std::stri
                       "memory leaks.";
         std::rethrow_exception(std::current_exception());
     }
-    xmlSetExternalEntityLoader(oldEntityLoader);
 
     if (mExceptionPtr)
     {

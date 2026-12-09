@@ -57,6 +57,8 @@ private:
                                       const std::string& actorOrganizationName,
                                       const std::string& organizationProfessionOid);
     static void patchTransformedAtcMedication(model::NumberAsStringParserDocument& document, const std::string& patchVersion);
+    static void patchTransformedAtcMedication(model::NumberAsStringParserDocument& document,
+                                              rapidjson::Value& medication, const std::string& patchVersion);
     static void patchTransformedAtcMedicationCoding(model::NumberAsStringParserDocument& document,
                                                     rapidjson::Value& coding, const std::string& patchVersion);
     static model::NumberAsStringParserDocument transformKbvMedication(const model::KbvMedicationGeneric& kbvMedication);

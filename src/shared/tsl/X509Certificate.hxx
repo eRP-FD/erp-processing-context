@@ -229,12 +229,28 @@ public:
     bool checkKeyUsage (const std::vector<KeyUsage>& keyUsages) const;
 
     /**
+     * Checks, if the key usage extension permits at least one of the given usages.
+     * A certificate without key usage extension is not restricted, in contrast to checkKeyUsage().
+     *
+     * @param keyUsages   the usages, one of them must be permitted
+     */
+    bool permitsAnyKeyUsage (const std::vector<KeyUsage>& keyUsages) const;
+
+    /**
      * Checks, if the extended key usage extension is available for the certificate and
      * if a list of bits are set for this extension.
      *
      * @param extendedKeyUsages   the list of bits
      */
     bool checkExtendedKeyUsage (const std::vector<ExtendedKeyUsage> &extendedKeyUsages) const;
+
+    /**
+     * Checks, if the extended key usage extension is available for the certificate and contains the given usage.
+     * Other usages in the extension are permitted, in contrast to checkExtendedKeyUsage().
+     *
+     * @param extendedKeyUsage   the usage that must be contained
+     */
+    bool hasExtendedKeyUsage (ExtendedKeyUsage extendedKeyUsage) const;
 
     /**
      * Checks, if the certificate policies extension of the certificate contains a given policy.

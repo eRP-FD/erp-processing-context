@@ -8,6 +8,7 @@
 #ifndef ERP_PROCESSING_CONTEXT_JSONLOG_HXX
 #define ERP_PROCESSING_CONTEXT_JSONLOG_HXX
 
+#include "shared/util/erp-rapidjson-config.hxx"
 #include "shared/util/ExceptionWrapper.hxx"
 
 #include <boost/exception/exception.hpp>

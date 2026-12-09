@@ -574,6 +574,20 @@ crlDistributionPoints  = URI:http://example.com/example_ca.crl
 
 
 ####################################################################
+# delegated OCSP responder certificate (RFC 6960, 4.2.2.2)
+[ocsp_signer_cert]
+
+basicConstraints       = CA:FALSE
+
+keyUsage               = digitalSignature
+
+subjectKeyIdentifier   = hash
+authorityKeyIdentifier = keyid,issuer
+
+extendedKeyUsage       = OCSPSigning
+
+
+####################################################################
 [vau_aut_cert]
 
 basicConstraints       = CA:FALSE

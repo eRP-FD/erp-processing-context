@@ -142,14 +142,13 @@ void XmlValidator::errorCallback(void* context, const char* msg, ...)
     try
     {
         Expect3(msg != nullptr && context != nullptr, "callback called with nullptr", std::logic_error);
-        if (context)
-            TVLOG(1) << "in context of: " << *static_cast<std::string*>(context);
 
         std::va_list args{}; //NOLINT(cppcoreguidelines-pro-type-vararg)
         va_start(args, msg);
-        TVLOG(1) << "XML validation failed: " << String::vaListToString(msg, args);
-        ErpFailWithDiagnostics(HttpStatus::BadRequest, "XML validation failed", String::vaListToString(msg, args));
+        const auto message = String::vaListToString(msg, args);
         va_end(args);
+        TVLOG(1) << "XML validation failed: " << message;
+        ErpFailWithDiagnostics(HttpStatus::BadRequest, "XML validation failed", message);
     }
     catch (...)
     {
@@ -161,13 +160,12 @@ void XmlValidator::warningCallback(void* context, const char* msg, ...)
     try
     {
         Expect3(msg != nullptr && context != nullptr, "callback called with nullptr", std::logic_error);
-        if (context)
-            TVLOG(1) << "in context of: " << *static_cast<std::string*>(context);
 
         std::va_list args{}; // NOLINT(cppcoreguidelines-pro-type-vararg)
         va_start(args, msg);
-        TVLOG(1) << String::vaListToString(msg, args);
+        const auto message = String::vaListToString(msg, args);
         va_end(args);
+        TVLOG(1) << message;
     }
     catch (...)
     {

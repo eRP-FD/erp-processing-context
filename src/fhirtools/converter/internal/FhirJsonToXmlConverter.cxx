@@ -306,7 +306,8 @@ size_t FhirJsonToXmlConverter::convertXHTMLMember(xmlNode& targetNode, const std
     auto xhtmlString = model::NumberAsStringParserDocument::getStringValueFromValue(&jsonMember);
     UniqueXmlNodeListPtr nodes = [&] {
         xmlNodePtr resultList = nullptr;
-        auto err = xmlParseInNodeContext(&targetNode, xhtmlString.begin(), gsl::narrow_cast<int>(xhtmlString.size()), XML_PARSE_NONET, &resultList);
+        auto err = xmlParseInNodeContext(&targetNode, xhtmlString.begin(), gsl::narrow_cast<int>(xhtmlString.size()),
+                                         XML_PARSE_NONET | XML_PARSE_NOERROR, &resultList);
         ModelExpect(err == XML_ERR_OK && resultList != nullptr, "parse error in xhtml element: " + elementName);
         return UniqueXmlNodeListPtr{resultList};
     }();

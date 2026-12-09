@@ -190,6 +190,7 @@ add_compile_definitions(ENABLE_LOG=1)
 # enable std::string support in RapidJSON across all targets
 add_compile_definitions(RAPIDJSON_HAS_STDSTRING=1)
 add_compile_definitions(RAPIDJSON_SCHEMA_VERBOSE=0)
+add_compile_definitions([[RAPIDJSON_ASSERT=_Pragma("GCC error \"include shared/util/erp-rapidjson-config.hxx missing\"")\;]])
 if(CMAKE_CXX_COMPILER_ID MATCHES "MSVC")
     #-Wall produces to much warnings when include the 3rd party library header files
     add_compile_options(-W4)

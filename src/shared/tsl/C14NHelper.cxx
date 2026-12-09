@@ -131,6 +131,9 @@ namespace
         {
             // parse xml document
             parserContext = xmlNewParserCtxt();
+            Expects(parserContext);
+            // suppress libxml2 output to stderr, a parse failure is reported below
+            xmlCtxtSetErrorHandler(parserContext, [](void*, const xmlError*) {}, nullptr);
             document = xmlCtxtReadMemory(parserContext, xml.data(), gsl::narrow_cast<int>(xml.size()),
                                          nullptr, nullptr, XML_PARSE_DTDATTR);
             Expects(document);

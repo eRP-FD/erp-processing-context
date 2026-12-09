@@ -618,6 +618,9 @@ generate_certificate sub_ca1_ec popp_zd_sig_ec "PoPP signer" popp_zd_sig_cert ec
 generate_certificate sub_ca1_ec popp_zd_sig2_ec "PoPP signer 2" popp_zd_sig_cert ec:prime256v1 $normal
 generate_certificate sub_ca1_ec popp_invalid_oid_zd_sig_ec "PoPP with invalid oid signer" popp_zd_sig_cert ec:prime256v1 $normal \
     subjectAltName="" crlDistributionPoints="" popp_oid="OID:1.2.345.6.78.9.123"
+# delegated OCSP responders (id-kp-OCSPSigning), used by the OCSP mock to sign the responses of the CA
+generate_certificate sub_ca1_ec ocsp_signer_ec "Example Inc. OCSP Responder" ocsp_signer_cert ec:brainpoolP256r1 $normal \
+    subjectAltName=email:admin@example.com
 generate_certificate sub_ca1_ec qes_cert1_ec "Example Inc. Test QES Certificate" qes_cert1 ec:brainpoolP256r1 \
     $normal subjectAltName=email:admin@example.com
 generate_certificate sub_ca1_ec arzt "Example Arzt Test QES Certificate" arzt ec:brainpoolP256r1 \
@@ -625,6 +628,8 @@ generate_certificate sub_ca1_ec arzt "Example Arzt Test QES Certificate" arzt ec
 generate_certificate sub_ca1_ec apotheker "Example Apotheker Test QES Certificate" apotheker ec:brainpoolP256r1 \
     $normal subjectAltName=email:apotheker@example.com
 generate_certificate outdated_ca_ec qes_cert1_ec "Example Inc. Test QES Certificate" qes_cert1 ec:brainpoolP256r1 \
+    $validBeforeOutdated subjectAltName=email:admin@example.com
+generate_certificate outdated_ca_ec ocsp_signer_ec "Example Inc. OCSP Responder" ocsp_signer_cert ec:brainpoolP256r1 \
     $validBeforeOutdated subjectAltName=email:admin@example.com
 generate_certificate outdated_ca_ec qes_cert2_ec "Example Inc. Test QES Certificate Invalid" qes_cert2 ec:brainpoolP256r1 \
     $normal subjectAltName=email:admin@example.com

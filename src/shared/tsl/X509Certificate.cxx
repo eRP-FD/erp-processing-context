@@ -7,6 +7,7 @@
 
 #include "shared/tsl/X509Certificate.hxx"
 
+#include <algorithm>
 #include <regex>
 #include <stdexcept>
 #include <unordered_set>
@@ -1027,6 +1028,30 @@ bool X509Certificate::checkKeyUsage (const std::vector<KeyUsage>& keyUsages) con
 
 
 
+bool X509Certificate::permitsAnyKeyUsage(const std::vector<KeyUsage>& keyUsages) const
+{
+    if (!pCert)
+    {
+        return false;
+    }
+
+    int criticality = 0;
+    int extIndex = -1;
+    std::shared_ptr<ASN1_BIT_STRING> keyUsage{
+        static_cast<ASN1_BIT_STRING*>(X509_get_ext_d2i(pCert.get(), NID_key_usage, &criticality,
+                                                       &extIndex)), ASN1_BIT_STRING_free};
+    if (criticality == -1)
+    {
+        // no key usage extension, the usage is not restricted
+        return true;
+    }
+
+    return keyUsage && std::any_of(keyUsages.begin(), keyUsages.end(), [&](const KeyUsage usage) {
+        return ASN1_BIT_STRING_get_bit(keyUsage.get(), static_cast<int>(usage)) != 0;
+    });
+}
+
+
 bool X509Certificate::checkExtendedKeyUsage(const std::vector<ExtendedKeyUsage> &extendedKeyUsages) const
 {
     if (!pCert)
@@ -1049,6 +1074,20 @@ bool X509Certificate::checkExtendedKeyUsage(const std::vector<ExtendedKeyUsage> 
     {
         return extendedKeyUsages.empty();
     }
+}
+
+
+bool X509Certificate::hasExtendedKeyUsage(const ExtendedKeyUsage extendedKeyUsage) const
+{
+    if (!pCert)
+    {
+        return false;
+    }
+
+    // Extended key usages unknown to OpenSSL are not represented in the bit mask (it is 0 for them),
+    // so the explicit bit check is required, a certificate with only unknown usages must not match.
+    return (X509_get_extension_flags(pCert.get()) & EXFLAG_XKUSAGE) == EXFLAG_XKUSAGE
+           && (X509_get_extended_key_usage(pCert.get()) & static_cast<uint32_t>(extendedKeyUsage)) != 0;
 }
 
 

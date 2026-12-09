@@ -14,6 +14,7 @@
 #include <string>
 #include <boost/core/noncopyable.hpp>
 #include <chrono>
+#include <optional>
 #include <vector>
 
 #if WITH_HSM_MOCK  != 1
@@ -48,6 +49,11 @@ public:
         Certificate certificate;
         Certificate issuer;
         CertificateOcspTestMode testMode;
+        /// optional explicit OCSP responder (certificate and its private key) that signs the response for this
+        /// certificate in createWithDelegatedResponder(), takes precedence over the delegated responders of the
+        /// generated test PKI
+        std::optional<Certificate> responderCertificate = std::nullopt;
+        std::optional<shared_EVP_PKEY> responderPrivateKey = std::nullopt;
     };
 
     /**
@@ -64,6 +70,26 @@ public:
         const std::vector<CertificatePair>& ocspResponderKnownCertificateCaPairs,
         Certificate& certificate,
         shared_EVP_PKEY& privateKey);
+
+    /**
+     * Like create(), but the OCSP response is signed by
+     *  - the explicit responder of the matching CertificatePair, if it has one, otherwise by
+     *  - the delegated OCSP responder (certificate with id-kp-OCSPSigning, issued by the CA) of the issuer of the
+     *    requested certificate, if the generated test PKI contains one for this CA
+     *    (`<generated_pki>/<ca>/certificates/ocsp_signer_ec`).
+     * For all other issuers the given default OCSP certificate and key are used.
+     */
+    static MockOcsp createWithDelegatedResponder (
+        const std::string& ocspRequest,
+        const std::vector<CertificatePair>& ocspResponderKnownCertificateCaPairs,
+        Certificate& defaultCertificate,
+        shared_EVP_PKEY& defaultPrivateKey);
+
+    static MockOcsp createWithDelegatedResponder (
+        OCSP_CERTID* certId,
+        const std::vector<CertificatePair>& ocspResponderKnownCertificateCaPairs,
+        Certificate& defaultCertificate,
+        shared_EVP_PKEY& defaultPrivateKey);
 
     /**
      * Convert an OCSP in PEM string representation into an OCSP_RESPONSE pointer (wrapped by MockOcsp).

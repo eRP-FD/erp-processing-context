@@ -21,6 +21,7 @@
 #include "shared/model/KbvMedicationBase.hxx"
 #include "shared/model/KbvMedicationRequest.hxx"
 #include "shared/model/KbvOrganization.hxx"
+#include "shared/model/MedicationDispenseId.hxx"
 #include "shared/model/MedicationDispenseOperationParameters.hxx"
 #include "shared/model/Patient.hxx"
 #include "shared/model/ResourceFactory.hxx"
@@ -1359,3 +1360,82 @@ TEST_F(Epa4AllTransformerTest, Erp38096AtcVersion)
                                              "epa-op-provide-prescription-erp-input-parameters"},
                     &transformed.jsonDocument());
 }
+
+namespace
+{
+struct ContainedMedicationAtcVersionParams
+{
+    std::string name;
+    std::string codingPath;
+    std::string existingVersion;
+};
+
+class Epa4AllTransformerContainedAtcVersionTest
+    : public Epa4AllTransformerTest,
+      public testing::WithParamInterface<ContainedMedicationAtcVersionParams>
+{
+};
+}
+
+TEST_P(Epa4AllTransformerContainedAtcVersionTest, Erp39728ContainedMedicationAtcVersion)
+{
+    const auto& xml = ResourceManager::instance().getStringResource(
+        "test/fhir/transformer/ibm_erp-39728-atc-version/test-atc-1.xml");
+    model::MedicationsAndDispenses medicationsAndDispenses;
+    medicationsAndDispenses.addFromParameters(model::MedicationDispenseOperationParameters::fromXmlNoValidation(xml));
+    ASSERT_EQ(medicationsAndDispenses.medicationDispenses.size(), 1);
+    // The exporter receives the dispense ID assigned by the processing context, not the UUID from $close.
+    medicationsAndDispenses.medicationDispenses.front().setId(
+        model::MedicationDispenseId::fromString("160.000.277.274.106.75-1"));
+    ASSERT_EQ(medicationsAndDispenses.medications.size(), 1);
+    auto medication = model::UnspecifiedResource::fromJson(medicationsAndDispenses.medications.front().jsonDocument());
+    for (size_t i = 0; i < 2; ++i)
+    {
+        const auto codingPath = "/contained/" + std::to_string(i) + GetParam().codingPath;
+        medication.setValue(rapidjson::Pointer{codingPath + "/system"}, model::resource::code_system::atc);
+        medication.setValue(rapidjson::Pointer{codingPath + "/code"}, "R01AC03");
+        if (! GetParam().existingVersion.empty())
+        {
+            medication.setValue(rapidjson::Pointer{codingPath + "/version"}, GetParam().existingVersion);
+        }
+    }
+    medicationsAndDispenses.medications.front() = model::GemErpPrMedication::fromJson(medication.jsonDocument());
+    model::MedicationDispenseBundle medicationDispenseBundle{"", medicationsAndDispenses.medicationDispenses,
+                                                             medicationsAndDispenses.medications};
+    auto bundle = model::Bundle::fromXmlNoValidation(medicationDispenseBundle.serializeToXmlString());
+    auto transformed = Epa4AllTransformer::transformMedicationDispense(
+        bundle, model::PrescriptionId::fromString("160.000.277.274.106.75"),
+        model::Timestamp::fromFhirDateTime("2026-08-07"), telematikIdFromAccessToken, organizationNameFromJwt,
+        std::string{profession_oid::oid_oeffentliche_apotheke});
+
+    const auto medications = transformed.getMedications();
+    ASSERT_EQ(medications.size(), 1);
+    const auto* contained = rapidjson::Pointer{"/contained"}.Get(*medications.front());
+    ASSERT_NE(contained, nullptr);
+    ASSERT_TRUE(contained->IsArray());
+    ASSERT_EQ(contained->Size(), 2);
+    for (const auto& containedMedication : contained->GetArray())
+    {
+        SCOPED_TRACE(serialize(containedMedication));
+        const auto* coding = rapidjson::Pointer{GetParam().codingPath}.Get(containedMedication);
+        ASSERT_NE(coding, nullptr);
+        const auto* system = rapidjson::Pointer{"/system"}.Get(*coding);
+        ASSERT_NE(system, nullptr);
+        ASSERT_EQ(str(*system), model::resource::code_system::atc);
+        const auto* version = rapidjson::Pointer{"/version"}.Get(*coding);
+        EXPECT_NE(version, nullptr);
+        if (version)
+        {
+            EXPECT_EQ(str(*version), GetParam().existingVersion.empty() ? "2026" : GetParam().existingVersion);
+        }
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Erp39728, Epa4AllTransformerContainedAtcVersionTest,
+    testing::Values(
+        ContainedMedicationAtcVersionParams{"IngredientMissingVersion", "/ingredient/0/itemCodeableConcept/coding/0", ""},
+        ContainedMedicationAtcVersionParams{"IngredientExistingVersion", "/ingredient/0/itemCodeableConcept/coding/0", "2024"},
+        ContainedMedicationAtcVersionParams{"CodeMissingVersion", "/code/coding/0", ""},
+        ContainedMedicationAtcVersionParams{"CodeExistingVersion", "/code/coding/0", "2024"}),
+    [](const testing::TestParamInfo<ContainedMedicationAtcVersionParams>& info) { return info.param.name; });

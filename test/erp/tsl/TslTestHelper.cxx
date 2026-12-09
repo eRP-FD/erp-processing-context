@@ -82,6 +82,22 @@ Certificate TslTestHelper::getDefaultOcspCertificateCa()
 }
 
 
+Certificate TslTestHelper::getSubCa1OcspResponderCertificate()
+{
+    static const std::string ocspResponderCertificatePem = ResourceManager::instance().getStringResource(
+        "test/generated_pki/sub_ca1_ec/certificates/ocsp_signer_ec/ocsp_signer_ec_cert.pem");
+    return Certificate::fromPem(ocspResponderCertificatePem);
+}
+
+
+shared_EVP_PKEY TslTestHelper::getSubCa1OcspResponderPrivateKey()
+{
+    return EllipticCurveUtils::pemToPrivatePublicKeyPair(SafeString{std::string{
+        ResourceManager::instance().getStringResource(
+            "test/generated_pki/sub_ca1_ec/certificates/ocsp_signer_ec/ocsp_signer_ec_key.pem")}});
+}
+
+
 Certificate TslTestHelper::getTslSignerCertificate()
 {
     static const std::string tslSignerCertificateString = ResourceManager::instance().getStringResource(
@@ -300,8 +316,9 @@ std::shared_ptr<Manager> TslTestHelper::createTslManager(
         }
         else
         {
-            requestSender->setOcspUrlRequestHandler(
-                url, knownCertificatesPairs, getDefaultOcspCertificate(), getDefaultOcspPrivateKey());
+            // OCSP responses for BNA certificates are signed by the delegated OCSP responder of the issuing CA
+            requestSender->setOcspUrlRequestHandler(url, knownCertificatesPairs, getDefaultOcspCertificate(),
+                                                    getDefaultOcspPrivateKey(), true);
         }
     }
 

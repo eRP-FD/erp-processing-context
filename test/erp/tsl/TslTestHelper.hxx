@@ -62,6 +62,9 @@ public:
     static Certificate getDefaultOcspCertificate();
     static shared_EVP_PKEY getDefaultOcspPrivateKey();
     static Certificate getDefaultOcspCertificateCa();
+    /// delegated OCSP responder (id-kp-OCSPSigning) issued by the generated sub_ca1_ec
+    static Certificate getSubCa1OcspResponderCertificate();
+    static shared_EVP_PKEY getSubCa1OcspResponderPrivateKey();
     static Certificate getTslSignerCertificate();
     static Certificate getTslSignerCACertificate();
 

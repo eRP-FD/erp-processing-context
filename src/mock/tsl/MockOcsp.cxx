@@ -17,8 +17,10 @@
 #include "shared/util/SafeString.hxx"
 #include "mock/util/MockConfiguration.hxx"
 
+#include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 
 
 namespace
@@ -173,6 +175,63 @@ namespace
 
         return std::nullopt;
     }
+
+
+    struct DelegatedOcspResponder
+    {
+        Certificate certificate;
+        shared_EVP_PKEY privateKey;
+    };
+
+    std::optional<DelegatedOcspResponder> loadDelegatedOcspResponder(const char* caName)
+    {
+        const auto pkiPath = MockConfiguration::instance().getPathValue(MockConfigurationKey::MOCK_GENERATED_PKI_PATH);
+        const auto responderDir = pkiPath / caName / "certificates" / "ocsp_signer_ec";
+        const auto certFile = responderDir / "ocsp_signer_ec_cert.pem";
+        const auto keyFile = responderDir / "ocsp_signer_ec_key.pem";
+        if (! std::filesystem::exists(certFile) || ! std::filesystem::exists(keyFile))
+        {
+            return std::nullopt;
+        }
+        return DelegatedOcspResponder{
+            .certificate = Certificate::fromPem(FileHelper::readFileAsString(certFile)),
+            .privateKey =
+                EllipticCurveUtils::pemToPrivatePublicKeyPair(SafeString{FileHelper::readFileAsString(keyFile)})};
+    }
+
+    /**
+     * Looks for the delegated OCSP responder (certificate with id-kp-OCSPSigning) of the CA that issued the
+     * certificate of the given certificate id in the generated test PKI.
+     * Issuers that are not part of the generated test PKI have no delegated responder.
+     */
+    std::optional<DelegatedOcspResponder> findDelegatedOcspResponder(OCSP_CERTID& certificateId)
+    {
+        ASN1_OBJECT* certificateIdMdOid = nullptr;
+        OpenSslExpect(1 == OCSP_id_get0_info(nullptr, &certificateIdMdOid, nullptr, nullptr, &certificateId),
+                      "can not get info from certificate id");
+        OpenSslExpect(certificateIdMdOid != nullptr, "can not get MD OID");
+        const EVP_MD* certificateIdMd = EVP_get_digestbyobj(certificateIdMdOid);
+        OpenSslExpect(certificateIdMd != nullptr, "can not get EVP_MD object from OID");
+
+        const auto pkiPath = MockConfiguration::instance().getPathValue(MockConfigurationKey::MOCK_GENERATED_PKI_PATH);
+        for (const char* caName : {"sub_ca1_ec", "outdated_ca_ec"})
+        {
+            const auto caFile = pkiPath / caName / "ca.pem";
+            if (! std::filesystem::exists(caFile))
+            {
+                continue;
+            }
+            const Certificate ca = Certificate::fromPem(FileHelper::readFileAsString(caFile));
+            // an id without subject only contains the issuer name and key hashes of the CA
+            const OcspCertidPtr caId(OCSP_cert_to_id(certificateIdMd, nullptr, ca.toX509()));
+            OpenSslExpect(caId != nullptr, "can not create certificate id of the CA");
+            if (OCSP_id_issuer_cmp(&certificateId, caId.get()) == 0)
+            {
+                return loadDelegatedOcspResponder(caName);
+            }
+        }
+        return std::nullopt;
+    }
 }
 
 
@@ -265,6 +324,43 @@ MockOcsp MockOcsp::create (
         getCertificateIdFromOcspRequest(ocspRequest);
     OpenSslExpect(certificateId != nullptr, "can not create certificate id");
     return create(certificateId.get(), ocspResponderKnownCertificateCaPairs, certificate, privateKey);
+}
+
+
+MockOcsp MockOcsp::createWithDelegatedResponder (
+    OCSP_CERTID* certId,
+    const std::vector<CertificatePair>& ocspResponderKnownCertificateCaPairs,
+    Certificate& defaultCertificate,
+    shared_EVP_PKEY& defaultPrivateKey)
+{
+    std::optional<CertificatePair> certificatePair =
+        findCertificateById(ocspResponderKnownCertificateCaPairs, *certId);
+    if (certificatePair.has_value() && certificatePair->responderCertificate.has_value() &&
+        certificatePair->responderPrivateKey.has_value())
+    {
+        return create(certId, ocspResponderKnownCertificateCaPairs, *certificatePair->responderCertificate,
+                      *certificatePair->responderPrivateKey);
+    }
+
+    std::optional<DelegatedOcspResponder> responder = findDelegatedOcspResponder(*certId);
+    if (responder.has_value())
+    {
+        return create(certId, ocspResponderKnownCertificateCaPairs, responder->certificate, responder->privateKey);
+    }
+    return create(certId, ocspResponderKnownCertificateCaPairs, defaultCertificate, defaultPrivateKey);
+}
+
+
+MockOcsp MockOcsp::createWithDelegatedResponder (
+    const std::string& ocspRequest,
+    const std::vector<CertificatePair>& ocspResponderKnownCertificateCaPairs,
+    Certificate& defaultCertificate,
+    shared_EVP_PKEY& defaultPrivateKey)
+{
+    OcspCertidPtr certificateId = getCertificateIdFromOcspRequest(ocspRequest);
+    OpenSslExpect(certificateId != nullptr, "can not create certificate id");
+    return createWithDelegatedResponder(certificateId.get(), ocspResponderKnownCertificateCaPairs,
+                                        defaultCertificate, defaultPrivateKey);
 }
 
 

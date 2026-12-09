@@ -16,31 +16,25 @@
 #include <sstream>
 
 
-namespace
-{
-
-void genericSuppressingErrorCallback(void*, const char*, ...)
-{
-}
-
-} // namespace
-
 XmlDocument::XmlDocument (const std::string_view xml)
     : mDocument(),
       mXPathContext(),
       mPathHead()
 {
-    xmlSetStructuredErrorFunc(nullptr, [](void*, const xmlError*) {
-        // suppress any output, we'll get the last error below, anyways
-    });
-    xmlSetGenericErrorFunc(nullptr, genericSuppressingErrorCallback);
-    auto oldEntityLoader = xmlGetExternalEntityLoader();
-    xmlSetExternalEntityLoader([](const char* URL, const char* /*ID*/, xmlParserCtxtPtr /*ctxt*/) -> xmlParserInputPtr {
-        TLOG(INFO) << "Suppressing external entity loading from " << URL;
-        return nullptr;
-    });
-
     auto parserContext = std::shared_ptr<xmlParserCtxt>(xmlNewParserCtxt(), xmlFreeParserCtxt);
+    Expect(parserContext != nullptr, "Could not create xmlParserCtxtPtr");
+    // suppress any output, we'll get the last error below, anyways
+    xmlCtxtSetErrorHandler(parserContext.get(), [](void*, const xmlError*) {}, nullptr);
+    xmlCtxtSetResourceLoader(
+        parserContext.get(),
+        [](void*, const char* url, const char* /*publicId*/, xmlResourceType, xmlParserInputFlags,
+           xmlParserInput** out) -> xmlParserErrors {
+            TLOG(INFO) << "Suppressing external entity loading from " << url;
+            *out = nullptr;
+            return XML_ERR_OK;
+        },
+        nullptr);
+
     mDocument = std::shared_ptr<xmlDoc>(
         xmlCtxtReadMemory(
             parserContext.get(),
@@ -50,8 +44,6 @@ XmlDocument::XmlDocument (const std::string_view xml)
             nullptr,
             XML_PARSE_DTDATTR),
         xmlFreeDoc);
-    // restore the entity loader so it can be used by the xsd schema validator
-    xmlSetExternalEntityLoader(oldEntityLoader);
 
     if (mDocument == nullptr)
     {

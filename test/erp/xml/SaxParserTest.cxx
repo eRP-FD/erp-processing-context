@@ -5,11 +5,37 @@
  * non-exclusively licensed to gematik GmbH
  */
 
+#include "fhirtools/util/Gsl.hxx"
 #include "fhirtools/util/SaxHandler.hxx"
 #include "fhirtools/util/XmlHelper.hxx"
+#include "fhirtools/util/XmlMemory.hxx"
+#include "shared/util/NoDeprecated.hxx"
 
-#include <functional>
 #include <gtest/gtest.h>
+#include <libxml/parser.h>
+#include <libxml/xmlerror.h>
+#include <cstddef>
+#include <functional>
+#include <string_view>
+
+namespace
+{
+class ScopedSaxParser : public fhirtools::SaxHandler
+{
+public:
+    using SaxHandler::parseStringView;
+};
+
+void countStructuredErrors(void* context, const xmlError*)
+{
+    ++*static_cast<std::size_t*>(context);
+}
+
+void countGenericErrors(void* context, const char*, ...)
+{
+    ++*static_cast<std::size_t*>(context);
+}
+}
 
 class SaxParserTest
     : public ::testing::Test
@@ -108,6 +134,80 @@ TEST_F(SaxParserTest, errorCallback) // NOLINT
     EXPECT_ANY_THROW(parseStringView("<root>"));
     EXPECT_TRUE(errorCalled);
 }
+
+
+class SaxParserErrorHandlerTest : public testing::TestWithParam<bool>
+{
+};
+
+TEST_P(SaxParserErrorHandlerTest, errorHandlersDoNotOutliveParser)
+{
+    // ERP-39784 / MS-44941d: a later malformed narrative must not call a destroyed SaxHandler.
+    // Save and restore both thread-local handlers, including their contexts, even on a fatal assertion.
+    BEGIN_NO_DEPRECATED_WARNINGS
+    const auto previousStructuredError = xmlStructuredError;
+    void* const previousStructuredContext = xmlStructuredErrorContext;
+    const auto previousGenericError = xmlGenericError;
+    void* const previousGenericContext = xmlGenericErrorContext;
+    std::size_t structuredErrors = 0;
+    std::size_t genericErrors = 0;
+    const auto restoreErrorHandlers = gsl::finally([&] {
+        xmlSetStructuredErrorFunc(previousStructuredContext, previousStructuredError);
+        xmlSetGenericErrorFunc(previousGenericContext, previousGenericError);
+    });
+    xmlSetStructuredErrorFunc(&structuredErrors, countStructuredErrors);
+    xmlSetGenericErrorFunc(&genericErrors, countGenericErrors);
+
+    {
+        ScopedSaxParser parser;
+        if (GetParam())
+        {
+            ASSERT_ANY_THROW(parser.parseStringView("<root>"));
+        }
+        else
+        {
+            ASSERT_NO_THROW(parser.parseStringView("<root/>"));
+        }
+        EXPECT_EQ(structuredErrors, 0);
+        EXPECT_EQ(genericErrors, 0);
+
+        // The SAX callback must be context-local even while the parser is still alive.
+        EXPECT_EQ(xmlStructuredError, countStructuredErrors);
+        EXPECT_EQ(xmlStructuredErrorContext, &structuredErrors);
+        EXPECT_EQ(xmlGenericError, countGenericErrors);
+        EXPECT_EQ(xmlGenericErrorContext, &genericErrors);
+    }
+
+    // Stop before triggering the dangling callback if the original bug is reintroduced.
+    ASSERT_EQ(xmlStructuredError, countStructuredErrors) << "SAX parsing replaced the thread-local structured handler";
+    ASSERT_EQ(xmlStructuredErrorContext, &structuredErrors) << "SAX parsing changed the structured handler context";
+    ASSERT_EQ(xmlGenericError, countGenericErrors) << "SAX parsing replaced the thread-local generic handler";
+    ASSERT_EQ(xmlGenericErrorContext, &genericErrors) << "SAX parsing changed the generic handler context";
+    END_NO_DEPRECATED_WARNINGS
+
+    constexpr std::string_view documentXml = R"(<Consent xmlns="http://hl7.org/fhir"/>)";
+    UniqueXmlDocumentPtr document{
+        xmlReadMemory(documentXml.data(), static_cast<int>(documentXml.size()), nullptr, nullptr, XML_PARSE_NONET)};
+    ASSERT_NE(document, nullptr);
+    auto* root = xmlDocGetRootElement(document.get());
+    ASSERT_NE(root, nullptr);
+
+    // An unclosed XHTML <p> triggers an ordinary XML syntax error. Deliberately omit XML_PARSE_NOERROR
+    // so the still-valid structured handler must receive it.
+    constexpr std::string_view narrative = R"(<div xmlns="http://www.w3.org/1999/xhtml"><p>Einwilligung</div>)";
+    xmlNodePtr parsedNodes = nullptr;
+    const auto result = xmlParseInNodeContext(root, narrative.data(), static_cast<int>(narrative.size()),
+                                              XML_PARSE_NONET, &parsedNodes);
+    const UniqueXmlNodeListPtr nodes{parsedNodes};
+    EXPECT_NE(result, XML_ERR_OK);
+    EXPECT_EQ(nodes, nullptr);
+    EXPECT_GT(structuredErrors, 0);
+    EXPECT_EQ(genericErrors, 0);
+}
+
+INSTANTIATE_TEST_SUITE_P(ERP39784, SaxParserErrorHandlerTest, testing::Bool(), [](const auto& info) {
+    return info.param ? "AfterParseFailure" : "AfterParseSuccess";
+});
 
 
 TEST_F(SaxParserTest, AttributeList) // NOLINT

@@ -31,9 +31,17 @@ public:
     void setResponse(const std::string& url, const std::string& response);
 
 
+    /**
+     * @param useDelegatedResponders  if true, responses for certificates issued by a CA of the generated test PKI are
+     *                                signed by the delegated OCSP responder of this CA (see
+     *                                MockOcsp::createWithDelegatedResponder()), otherwise the default OCSP
+     *                                certificate is always used. TSL mode requires the OCSP responder to be listed in
+     *                                the TSL, so handlers used in TSL mode must not use delegated responders.
+     */
     void setOcspUrlRequestHandler(const std::string& url,
                                   const std::vector<MockOcsp::CertificatePair>& ocspResponderKnownCertificateCaPairs,
-                                  const Certificate& defaultOcspCertificate, shared_EVP_PKEY defaultOcspPrivateKey);
+                                  const Certificate& defaultOcspCertificate, shared_EVP_PKEY defaultOcspPrivateKey,
+                                  bool useDelegatedResponders = false);
 
     /**
      * Enforce strict mode (default). If using non-strict mode, will pass

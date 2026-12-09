@@ -26,6 +26,8 @@
 #include "test/util/ResourceManager.hxx"
 #include "test/util/StaticData.hxx"
 
+#include <openssl/x509v3.h>
+#include <span>
 #include <test_config.h>
 #include <unordered_set>
 
@@ -749,12 +751,16 @@ TEST_F(TslManagerTest, validateQesCertificateOcspCertificateUnknown_Fail)//NOLIN
 
     const Certificate certificateCA = getCACert(sub_ca1_ec);
 
-    std::shared_ptr<TslManager> manager = TslTestHelper::createTslManager<TslManager>(
-        {},
-        {},
-        {
-            {ocspUrl,
-                {{certificate, certificateCA, MockOcsp::CertificateOcspTestMode::SUCCESS}}}});
+    // the response is signed by the default OCSP responder, which is neither a delegated responder of a CA
+    // nor part of the BNetzA-VL, as it is removed from the trust store below
+    const MockOcsp::CertificatePair certificatePair{
+        .certificate = certificate,
+        .issuer = certificateCA,
+        .testMode = MockOcsp::CertificateOcspTestMode::SUCCESS,
+        .responderCertificate = TslTestHelper::getDefaultOcspCertificate(),
+        .responderPrivateKey = TslTestHelper::getDefaultOcspPrivateKey()};
+    std::shared_ptr<TslManager> manager =
+        TslTestHelper::createTslManager<TslManager>({}, {}, {{ocspUrl, {certificatePair}}});
 
     std::weak_ptr<TslManager> mgrWeakPtr{manager};
     manager->addPostUpdateHook([mgrWeakPtr] {
@@ -1247,7 +1253,7 @@ TEST_F(TslManagerTest, permitOutdatedProducedAt)//NOLINT(readability-function-co
 
     auto ocspCert = TslTestHelper::getDefaultOcspCertificate();
     auto ocspKey = TslTestHelper::getDefaultOcspPrivateKey();
-    auto outdatedResponse = MockOcsp::create(certId.get(), {certPairValid}, ocspCert, ocspKey).toDer();
+    auto outdatedResponse = MockOcsp::createWithDelegatedResponder(certId.get(), {certPairValid}, ocspCert, ocspKey).toDer();
     // as we cannot modify producedAt value in the ocsp response other than by modifying the system time,
     // wait a few seconds, so by moving the reference time forward, outdatedResponse will be seen as outdated
     // while the ocsp response from the manager is within the 37 seconds of tolerance
@@ -1278,7 +1284,8 @@ TEST_F(TslManagerTest, permitOutdatedProducedAt)//NOLINT(readability-function-co
     {
         auto certPairInvalid = certPairValid;
         certPairInvalid.testMode = testMode;
-        auto response = MockOcsp::create(certId.get(), {certPairInvalid}, ocspCert, ocspKey).toDer();
+        auto response =
+            MockOcsp::createWithDelegatedResponder(certId.get(), {certPairInvalid}, ocspCert, ocspKey).toDer();
         checkDescriptor.timeSettings.referenceTimePoint = std::chrono::system_clock::now();
         checkDescriptor.timeSettings.gracePeriod = std::chrono::seconds{600};
         checkDescriptor.providedOcspResponse = OcspHelper::stringToOcspResponse(response);
@@ -1287,6 +1294,821 @@ TEST_F(TslManagerTest, permitOutdatedProducedAt)//NOLINT(readability-function-co
             TslError);
     }
 // GEMREQ-end A_24913
+}
+
+
+namespace
+{
+    /**
+     * Creates a certificate that merely *claims* to be issued by `ca`: issuer DN and AuthorityKeyIdentifier are
+     * copied from the CA (both are public fields), but the certificate is signed with the attacker's own key,
+     * the CA never signed it.
+     */
+    Certificate createForgedOcspSignerClaimingIssuer(const Certificate& ca, shared_EVP_PKEY& attackerKey)
+    {
+        Certificate caCopy = ca;
+        shared_X509 caX509 = caCopy.toX509();
+
+        shared_X509 forged = shared_X509::make(X509_new());
+        OpenSslExpect(forged != nullptr, "can not create X509");
+        X509_set_version(forged.get(), 2);
+        ASN1_INTEGER_set(X509_get_serialNumber(forged.get()), 0x4242);
+        X509_gmtime_adj(X509_getm_notBefore(forged.get()), -3600);
+        X509_gmtime_adj(X509_getm_notAfter(forged.get()), 24L * 3600L);
+        OpenSslExpect(X509_set_pubkey(forged.get(), attackerKey.get()) == 1, "can not set public key");
+
+        X509_NAME* subject = X509_get_subject_name(forged.get());
+        X509_NAME_add_entry_by_txt(subject, "C", MBSTRING_ASC, reinterpret_cast<const unsigned char*>("DE"), -1, -1, 0);
+        X509_NAME_add_entry_by_txt(subject, "CN", MBSTRING_ASC,
+                                   reinterpret_cast<const unsigned char*>("Forged OCSP Signer"), -1, -1, 0);
+        // copy the issuer DN of the real CA
+        OpenSslExpect(X509_set_issuer_name(forged.get(), X509_get_subject_name(caX509.get())) == 1,
+                      "can not set issuer name");
+
+        X509V3_CTX ctx;
+        X509V3_set_ctx(&ctx, caX509.get(), forged.get(), nullptr, nullptr, 0);
+        // copy the AuthorityKeyIdentifier of the real CA (taken from the CA's SubjectKeyIdentifier)
+        std::unique_ptr<X509_EXTENSION, decltype(&X509_EXTENSION_free)> aki(
+            X509V3_EXT_conf_nid(nullptr, &ctx, NID_authority_key_identifier, "keyid:always"), X509_EXTENSION_free);
+        OpenSslExpect(aki != nullptr, "can not create AKI extension");
+        OpenSslExpect(X509_add_ext(forged.get(), aki.get(), -1) == 1, "can not add AKI extension");
+        std::unique_ptr<X509_EXTENSION, decltype(&X509_EXTENSION_free)> eku(
+            X509V3_EXT_conf_nid(nullptr, &ctx, NID_ext_key_usage, "OCSPSigning"), X509_EXTENSION_free);
+        OpenSslExpect(eku != nullptr, "can not create EKU extension");
+        OpenSslExpect(X509_add_ext(forged.get(), eku.get(), -1) == 1, "can not add EKU extension");
+
+        // signed with the attacker's key, NOT with the CA's key
+        OpenSslExpect(X509_sign(forged.get(), attackerKey.get(), EVP_sha256()) > 0, "can not sign forged certificate");
+        return Certificate(std::move(forged));
+    }
+
+    /// Creates an OCSP response that claims `certificate` is `good`, signed by a forged signer certificate.
+    std::string createForgedGoodOcspResponse(const Certificate& certificate, const Certificate& certificateCA)
+    {
+        auto attackerKey = shared_EVP_PKEY::make(EVP_EC_gen("P-256"));
+        OpenSslExpect(attackerKey != nullptr, "can not generate attacker key");
+        Certificate forgedSigner = createForgedOcspSignerClaimingIssuer(certificateCA, attackerKey);
+
+        OcspCertidPtr certId(OCSP_cert_to_id(nullptr, certificate.toX509(), certificateCA.toX509()));
+        const MockOcsp::CertificatePair goodPair{
+            .certificate = certificate,
+            .issuer = certificateCA,
+            .testMode = MockOcsp::CertificateOcspTestMode::SUCCESS};
+        return MockOcsp::create(certId.get(), {goodPair}, forgedSigner, attackerKey).toDer();
+    }
+}
+
+
+/**
+ * Security regression test (OCSP signer is not verified against its claimed issuer CA).
+ *
+ * The certificate is REVOKED according to the real OCSP responder. An attacker holding the revoked certificate
+ * provides an OCSP response `good`, signed by a certificate which only copies issuer DN + AuthorityKeyIdentifier of
+ * the real BNetzA-VL CA, but was never signed by that CA.
+ * The forged OCSP response must be rejected.
+ */
+TEST_F(TslManagerTest, forgedOcspSignerCopyingIssuerAndAki_Rejected)
+{
+    const Certificate certificate = getCert(sub_ca1_ec, qes_cert1_ec);
+    X509Certificate x509Certificate = X509Certificate::createFromBase64(certificate.toBase64Der());
+    const Certificate certificateCA = getCACert(sub_ca1_ec);
+
+    // the real OCSP responder knows the certificate as REVOKED
+    std::shared_ptr<TslManager> manager = TslTestHelper::createTslManager<TslManager>(
+        {}, {}, {{ocspUrl, {{certificate, certificateCA, MockOcsp::CertificateOcspTestMode::REVOKED}}}});
+
+    // control: without the forged response the certificate is correctly rejected
+    ASSERT_THROW(manager->verifyCertificate(TslMode::BNA, x509Certificate, {CertificateType::C_HP_QES},
+                                            TslTestHelper::getDefaultTestOcspCheckDescriptor()),
+                 TslError);
+
+    auto checkDescriptor = TslTestHelper::getDefaultTestOcspCheckDescriptor();
+    checkDescriptor.mode = OcspCheckDescriptor::PROVIDED_ONLY;
+    checkDescriptor.providedOcspResponse =
+        OcspHelper::stringToOcspResponse(createForgedGoodOcspResponse(certificate, certificateCA));
+    ASSERT_NE(checkDescriptor.providedOcspResponse, nullptr);
+
+    // the forged signer was not issued by the CA, the response must be rejected because of its signer
+    EXPECT_TSL_ERROR_THROW(
+        manager->verifyCertificate(TslMode::BNA, x509Certificate, {CertificateType::C_HP_QES}, checkDescriptor),
+        {TslErrorCode::OCSP_SIGNATURE_ERROR},
+        HttpStatus::BadRequest);
+}
+
+
+/**
+ * Same attack, but checks that the forged `good` response does not end up in the process-wide OCSP cache
+ * where it would poison later checks of the (revoked) certificate.
+ */
+TEST_F(TslManagerTest, forgedOcspSignerCopyingIssuerAndAki_DoesNotPoisonCache)
+{
+    const Certificate certificate = getCert(sub_ca1_ec, qes_cert1_ec);
+    X509Certificate x509Certificate = X509Certificate::createFromBase64(certificate.toBase64Der());
+    const Certificate certificateCA = getCACert(sub_ca1_ec);
+
+    std::shared_ptr<TslManager> manager = TslTestHelper::createTslManager<TslManager>(
+        {}, {}, {{ocspUrl, {{certificate, certificateCA, MockOcsp::CertificateOcspTestMode::REVOKED}}}});
+
+    // this mode caches the provided response if it is considered valid
+    auto checkDescriptor = TslTestHelper::getDefaultTestOcspCheckDescriptor();
+    checkDescriptor.mode = OcspCheckDescriptor::PROVIDED_OR_CACHE_REQUEST_IF_INVALID;
+    checkDescriptor.providedOcspResponse =
+        OcspHelper::stringToOcspResponse(createForgedGoodOcspResponse(certificate, certificateCA));
+    ASSERT_NE(checkDescriptor.providedOcspResponse, nullptr);
+
+    try
+    {
+        manager->verifyCertificate(TslMode::BNA, x509Certificate, {CertificateType::C_HP_QES}, checkDescriptor);
+    }
+    catch (const TslError&)
+    {
+        // expected for a revoked certificate
+    }
+
+    auto cachedOnly = TslTestHelper::getDefaultTestOcspCheckDescriptor();
+    cachedOnly.mode = OcspCheckDescriptor::CACHED_ONLY;
+    try
+    {
+        const auto cached = manager->getCertificateOcspResponse(TslMode::BNA, x509Certificate,
+                                                                {CertificateType::C_HP_QES}, cachedOnly);
+        EXPECT_NE(CertificateStatus::good, cached.status.certificateStatus)
+            << "VULNERABLE: forged OCSP 'good' response was cached";
+    }
+    catch (const TslError&)
+    {
+        // nothing in the cache is fine as well
+    }
+}
+
+
+namespace
+{
+    /// Issues a certificate for `subjectKey` that is really signed by `issuerKey`.
+    /// CA certificates get basicConstraints CA:TRUE, others get the key usage `keyUsage` and the extended key usage
+    /// `extendedKeyUsage` (each extension is omitted if it is empty).
+    Certificate issueCertificate(const std::string& commonName,
+                                 shared_EVP_PKEY& subjectKey,
+                                 Certificate& issuer,
+                                 shared_EVP_PKEY& issuerKey,
+                                 bool isCa,
+                                 const std::string& extendedKeyUsage = "OCSPSigning",
+                                 const std::string& keyUsage = "critical,digitalSignature")
+    {
+        shared_X509 issuerX509 = issuer.toX509();
+        shared_X509 cert = shared_X509::make(X509_new());
+        OpenSslExpect(cert != nullptr, "can not create X509");
+        X509_set_version(cert.get(), 2);
+        ASN1_INTEGER_set(X509_get_serialNumber(cert.get()), isCa ? 0x5001 : 0x5002);
+        X509_gmtime_adj(X509_getm_notBefore(cert.get()), -3600);
+        X509_gmtime_adj(X509_getm_notAfter(cert.get()), 24L * 3600L);
+        OpenSslExpect(X509_set_pubkey(cert.get(), subjectKey.get()) == 1, "can not set public key");
+
+        X509_NAME* subject = X509_get_subject_name(cert.get());
+        X509_NAME_add_entry_by_txt(subject, "C", MBSTRING_ASC, reinterpret_cast<const unsigned char*>("DE"), -1, -1, 0);
+        X509_NAME_add_entry_by_txt(subject, "CN", MBSTRING_ASC,
+                                   reinterpret_cast<const unsigned char*>(commonName.c_str()), -1, -1, 0);
+        OpenSslExpect(X509_set_issuer_name(cert.get(), X509_get_subject_name(issuerX509.get())) == 1,
+                      "can not set issuer name");
+
+        X509V3_CTX ctx;
+        X509V3_set_ctx(&ctx, issuerX509.get(), cert.get(), nullptr, nullptr, 0);
+        const auto addExtension = [&](int nid, const char* value)
+        {
+            std::unique_ptr<X509_EXTENSION, decltype(&X509_EXTENSION_free)> extension(
+                X509V3_EXT_conf_nid(nullptr, &ctx, nid, value), X509_EXTENSION_free);
+            OpenSslExpect(extension != nullptr, "can not create extension");
+            OpenSslExpect(X509_add_ext(cert.get(), extension.get(), -1) == 1, "can not add extension");
+        };
+        addExtension(NID_subject_key_identifier, "hash");
+        addExtension(NID_authority_key_identifier, "keyid:always");
+        if (isCa)
+        {
+            addExtension(NID_basic_constraints, "critical,CA:TRUE");
+            addExtension(NID_key_usage, "critical,keyCertSign,cRLSign");
+        }
+        else
+        {
+            if (! keyUsage.empty())
+            {
+                addExtension(NID_key_usage, keyUsage.c_str());
+            }
+            if (! extendedKeyUsage.empty())
+            {
+                addExtension(NID_ext_key_usage, extendedKeyUsage.c_str());
+            }
+        }
+
+        OpenSslExpect(X509_sign(cert.get(), issuerKey.get(), EVP_sha256()) > 0, "can not sign certificate");
+        return Certificate(std::move(cert));
+    }
+
+    /// Creates a good OCSP response for `certificate` signed by a legitimate OCSP signer, that is
+    /// issued by an intermediate CA, which in turn is issued by `certificateCA`.
+    struct IntermediateCaScenario
+    {
+        Certificate intermediateCa;
+        std::string ocspResponse;
+    };
+
+    IntermediateCaScenario createOcspResponseSignedViaIntermediateCa(const Certificate& certificate,
+                                                                     Certificate& certificateCA,
+                                                                     const std::string& caKeyPem,
+                                                                     const std::string& signerExtendedKeyUsage = "OCSPSigning",
+                                                                     const std::string& signerKeyUsage = "critical,digitalSignature")
+    {
+        auto caKey = EllipticCurveUtils::pemToPrivatePublicKeyPair(SafeString{std::string{caKeyPem}});
+        auto intermediateKey = shared_EVP_PKEY::make(EVP_EC_gen("P-256"));
+        auto signerKey = shared_EVP_PKEY::make(EVP_EC_gen("P-256"));
+        OpenSslExpect(intermediateKey != nullptr && signerKey != nullptr, "can not generate keys");
+
+        Certificate intermediate = issueCertificate("Intermediate CA", intermediateKey, certificateCA, caKey, true);
+        Certificate signer = issueCertificate("OCSP Signer of Intermediate CA", signerKey, intermediate,
+                                              intermediateKey, false, signerExtendedKeyUsage, signerKeyUsage);
+
+        OcspCertidPtr certId(OCSP_cert_to_id(nullptr, certificate.toX509(), certificateCA.toX509()));
+        const MockOcsp::CertificatePair goodPair{.certificate = certificate,
+                                                 .issuer = certificateCA,
+                                                 .testMode = MockOcsp::CertificateOcspTestMode::SUCCESS};
+        return {std::move(intermediate), MockOcsp::create(certId.get(), {goodPair}, signer, signerKey).toDer()};
+    }
+}
+
+
+/**
+ * The OCSP signer is issued by an intermediate CA which is NOT listed in the BNetzA-VL (only its parent is).
+ * The signer is looked up by its direct issuer, so it can not be found and the response is rejected.
+ */
+TEST_F(TslManagerTest, ocspSignerIssuedByIntermediateCaNotInTrustStore_Rejected)
+{
+    const Certificate certificate = getCert(sub_ca1_ec, qes_cert1_ec);
+    X509Certificate x509Certificate = X509Certificate::createFromBase64(certificate.toBase64Der());
+    Certificate certificateCA = getCACert(sub_ca1_ec);
+
+    std::shared_ptr<TslManager> manager = TslTestHelper::createTslManager<TslManager>(
+        {}, {}, {{ocspUrl, {{certificate, certificateCA, MockOcsp::CertificateOcspTestMode::SUCCESS}}}});
+
+    auto scenario = createOcspResponseSignedViaIntermediateCa(
+        certificate, certificateCA, resourceManager.getStringResource("test/generated_pki/sub_ca1_ec/private/ca_key.pem"));
+
+    auto checkDescriptor = TslTestHelper::getDefaultTestOcspCheckDescriptor();
+    checkDescriptor.mode = OcspCheckDescriptor::PROVIDED_ONLY;
+    checkDescriptor.providedOcspResponse = OcspHelper::stringToOcspResponse(scenario.ocspResponse);
+    ASSERT_NE(checkDescriptor.providedOcspResponse, nullptr);
+
+    EXPECT_TSL_ERROR_THROW(
+        manager->verifyCertificate(TslMode::BNA, x509Certificate, {CertificateType::C_HP_QES}, checkDescriptor),
+        {TslErrorCode::OCSP_CERT_MISSING},
+        HttpStatus::BadRequest);
+}
+
+
+/**
+ * Same as above, but the intermediate CA is listed in the BNetzA-VL: the signer is issued by it and accepted.
+ */
+TEST_F(TslManagerTest, ocspSignerIssuedByIntermediateCaInTrustStore_Success)
+{
+    const Certificate certificate = getCert(sub_ca1_ec, qes_cert1_ec);
+    X509Certificate x509Certificate = X509Certificate::createFromBase64(certificate.toBase64Der());
+    Certificate certificateCA = getCACert(sub_ca1_ec);
+
+    std::shared_ptr<TslManager> manager = TslTestHelper::createTslManager<TslManager>(
+        {}, {}, {{ocspUrl, {{certificate, certificateCA, MockOcsp::CertificateOcspTestMode::SUCCESS}}}});
+
+    auto scenario = createOcspResponseSignedViaIntermediateCa(
+        certificate, certificateCA, resourceManager.getStringResource("test/generated_pki/sub_ca1_ec/private/ca_key.pem"));
+
+    std::weak_ptr<TslManager> mgrWeakPtr{manager};
+    manager->addPostUpdateHook([mgrWeakPtr, intermediate = scenario.intermediateCa] {
+        auto tslManager = mgrWeakPtr.lock();
+        if (! tslManager)
+            return;
+        TslTestHelper::addCaCertificateToTrustStore(intermediate, *tslManager, TslMode::BNA);
+    });
+
+    auto checkDescriptor = TslTestHelper::getDefaultTestOcspCheckDescriptor();
+    checkDescriptor.mode = OcspCheckDescriptor::PROVIDED_ONLY;
+    checkDescriptor.providedOcspResponse = OcspHelper::stringToOcspResponse(scenario.ocspResponse);
+    ASSERT_NE(checkDescriptor.providedOcspResponse, nullptr);
+
+    EXPECT_NO_THROW(
+        manager->verifyCertificate(TslMode::BNA, x509Certificate, {CertificateType::C_HP_QES}, checkDescriptor));
+}
+
+
+namespace
+{
+    /// Copies `leaf` (all extensions, subject, key), but re-issues it under `issuer`: new issuer DN, new AKI,
+    /// signed with `issuerKey`.
+    Certificate reissueLeafUnderIssuer(const Certificate& leaf, Certificate& issuer, shared_EVP_PKEY& issuerKey)
+    {
+        shared_X509 issuerX509 = issuer.toX509();
+        shared_X509 reissued = shared_X509::make(X509_dup(leaf.toX509().get()));
+        OpenSslExpect(reissued != nullptr, "can not duplicate certificate");
+        OpenSslExpect(X509_set_issuer_name(reissued.get(), X509_get_subject_name(issuerX509.get())) == 1,
+                      "can not set issuer name");
+        const int akiIndex = X509_get_ext_by_NID(reissued.get(), NID_authority_key_identifier, -1);
+        if (akiIndex >= 0)
+        {
+            X509_EXTENSION_free(X509_delete_ext(reissued.get(), akiIndex));
+        }
+        X509V3_CTX ctx;
+        X509V3_set_ctx(&ctx, issuerX509.get(), reissued.get(), nullptr, nullptr, 0);
+        std::unique_ptr<X509_EXTENSION, decltype(&X509_EXTENSION_free)> aki(
+            X509V3_EXT_conf_nid(nullptr, &ctx, NID_authority_key_identifier, "keyid:always"), X509_EXTENSION_free);
+        OpenSslExpect(aki != nullptr && X509_add_ext(reissued.get(), aki.get(), -1) == 1, "can not set AKI");
+        OpenSslExpect(X509_sign(reissued.get(), issuerKey.get(), EVP_sha256()) > 0, "can not sign certificate");
+        return Certificate(std::move(reissued));
+    }
+}
+
+
+/**
+ * RFC 6960, 4.2.2.2, criterion 2, with an intermediate CA that is NOT listed in the BNetzA-VL (its issuer is):
+ * the leaf certificate and the OCSP response are both signed by this intermediate CA.
+ * The leaf is rejected before its OCSP response is evaluated, because its issuer is not in the trust store.
+ */
+TEST_F(TslManagerTest, leafAndOcspResponseSignedByUnlistedIntermediateCa_Rejected)
+{
+    const Certificate originalLeaf = getCert(sub_ca1_ec, qes_cert1_ec);
+    Certificate listedCa = getCACert(sub_ca1_ec);
+    const std::string caKeyPem = resourceManager.getStringResource("test/generated_pki/sub_ca1_ec/private/ca_key.pem");
+    auto caKey = EllipticCurveUtils::pemToPrivatePublicKeyPair(SafeString{std::string{caKeyPem}});
+    auto intermediateKey = shared_EVP_PKEY::make(EVP_EC_gen("P-256"));
+    OpenSslExpect(intermediateKey != nullptr, "can not generate key");
+
+    // intermediate CA below the listed CA, not listed itself
+    Certificate intermediate = issueCertificate("Intermediate CA", intermediateKey, listedCa, caKey, true);
+    // leaf issued by the intermediate CA
+    const Certificate leaf = reissueLeafUnderIssuer(originalLeaf, intermediate, intermediateKey);
+    X509Certificate x509Leaf = X509Certificate::createFromBase64(leaf.toBase64Der());
+    ASSERT_TRUE(x509Leaf.signatureIsValidAndWasSignedBy(X509Certificate::createFromBase64(intermediate.toBase64Der())));
+
+    // the OCSP response is signed directly by the intermediate CA (the issuer of the leaf), criterion 2
+    OcspCertidPtr certId(OCSP_cert_to_id(nullptr, leaf.toX509(), intermediate.toX509()));
+    const MockOcsp::CertificatePair goodPair{.certificate = leaf,
+                                             .issuer = intermediate,
+                                             .testMode = MockOcsp::CertificateOcspTestMode::SUCCESS};
+
+    std::shared_ptr<TslManager> manager = TslTestHelper::createTslManager<TslManager>(
+        {}, {}, {{ocspUrl, {goodPair}}});
+
+    auto checkDescriptor = TslTestHelper::getDefaultTestOcspCheckDescriptor();
+    checkDescriptor.mode = OcspCheckDescriptor::PROVIDED_ONLY;
+    checkDescriptor.providedOcspResponse = OcspHelper::stringToOcspResponse(
+        MockOcsp::create(certId.get(), {goodPair}, intermediate, intermediateKey).toDer());
+    ASSERT_NE(checkDescriptor.providedOcspResponse, nullptr);
+
+    EXPECT_TSL_ERROR_THROW(
+        manager->verifyCertificate(TslMode::BNA, x509Leaf, {CertificateType::C_HP_QES}, checkDescriptor),
+        {TslErrorCode::CA_CERT_MISSING},
+        HttpStatus::BadRequest);
+}
+
+
+/**
+ * Isolates the OCSP signer check of the scenario above: a certificate of the listed CA, but the OCSP response is
+ * signed by an unlisted intermediate CA. The intermediate CA is found through its own issuer (the listed CA), but
+ * it is not an OCSP responder certificate (no id-kp-OCSPSigning), and it is not the issuer of the certificate
+ * in question either, so the response is rejected.
+ */
+TEST_F(TslManagerTest, ocspResponseSignedByUnlistedIntermediateCaWithoutOcspSigning_Rejected)
+{
+    const Certificate leaf = getCert(sub_ca1_ec, qes_cert1_ec);
+    X509Certificate x509Leaf = X509Certificate::createFromBase64(leaf.toBase64Der());
+    Certificate listedCa = getCACert(sub_ca1_ec);
+    const std::string caKeyPem = resourceManager.getStringResource("test/generated_pki/sub_ca1_ec/private/ca_key.pem");
+    auto caKey = EllipticCurveUtils::pemToPrivatePublicKeyPair(SafeString{std::string{caKeyPem}});
+    auto intermediateKey = shared_EVP_PKEY::make(EVP_EC_gen("P-256"));
+    OpenSslExpect(intermediateKey != nullptr, "can not generate key");
+    Certificate intermediate = issueCertificate("Intermediate CA", intermediateKey, listedCa, caKey, true);
+
+    OcspCertidPtr certId(OCSP_cert_to_id(nullptr, leaf.toX509(), listedCa.toX509()));
+    const MockOcsp::CertificatePair goodPair{.certificate = leaf,
+                                             .issuer = listedCa,
+                                             .testMode = MockOcsp::CertificateOcspTestMode::SUCCESS};
+
+    std::shared_ptr<TslManager> manager = TslTestHelper::createTslManager<TslManager>(
+        {}, {}, {{ocspUrl, {goodPair}}});
+
+    auto checkDescriptor = TslTestHelper::getDefaultTestOcspCheckDescriptor();
+    checkDescriptor.mode = OcspCheckDescriptor::PROVIDED_ONLY;
+    checkDescriptor.providedOcspResponse = OcspHelper::stringToOcspResponse(
+        MockOcsp::create(certId.get(), {goodPair}, intermediate, intermediateKey).toDer());
+    ASSERT_NE(checkDescriptor.providedOcspResponse, nullptr);
+
+    EXPECT_TSL_ERROR_THROW(
+        manager->verifyCertificate(TslMode::BNA, x509Leaf, {CertificateType::C_HP_QES}, checkDescriptor),
+        {TslErrorCode::WRONG_EXTENDEDKEYUSAGE},
+        HttpStatus::BadRequest);
+}
+
+
+/**
+ * RFC 6960, 4.2.2.2, criterion 3: the OCSP signer, which is issued by a CA from the BNetzA-VL, must include
+ * id-kp-OCSPSigning in its extended key usage. Further usages are permitted, a missing extension, other usages
+ * only, or usages unknown to OpenSSL only are not.
+ */
+TEST_F(TslManagerTest, ocspSignerExtendedKeyUsage)//NOLINT(readability-function-cognitive-complexity)
+{
+    const Certificate certificate = getCert(sub_ca1_ec, qes_cert1_ec);
+    X509Certificate x509Certificate = X509Certificate::createFromBase64(certificate.toBase64Der());
+    const std::string caKeyPem = resourceManager.getStringResource("test/generated_pki/sub_ca1_ec/private/ca_key.pem");
+
+    struct TestCase
+    {
+        std::string extendedKeyUsage;
+        bool accepted;
+    };
+    const std::vector<TestCase> testCases{{"OCSPSigning", true},
+                                          {"OCSPSigning,clientAuth", true},
+                                          {"OCSPSigning,1.2.3.4", true},
+                                          {"clientAuth", false},
+                                          {"anyExtendedKeyUsage", false},
+                                          {"1.2.3.4", false},
+                                          {"", false}};
+
+    for (const auto& testCase : testCases)
+    {
+        SCOPED_TRACE("extendedKeyUsage=[" + testCase.extendedKeyUsage + "]");
+        Certificate certificateCA = getCACert(sub_ca1_ec);
+        std::shared_ptr<TslManager> manager = TslTestHelper::createTslManager<TslManager>(
+            {}, {}, {{ocspUrl, {{certificate, certificateCA, MockOcsp::CertificateOcspTestMode::SUCCESS}}}});
+
+        auto scenario = createOcspResponseSignedViaIntermediateCa(certificate, certificateCA, caKeyPem,
+                                                                  testCase.extendedKeyUsage);
+        std::weak_ptr<TslManager> mgrWeakPtr{manager};
+        manager->addPostUpdateHook([mgrWeakPtr, intermediate = scenario.intermediateCa] {
+            auto tslManager = mgrWeakPtr.lock();
+            if (! tslManager)
+                return;
+            TslTestHelper::addCaCertificateToTrustStore(intermediate, *tslManager, TslMode::BNA);
+        });
+
+        auto checkDescriptor = TslTestHelper::getDefaultTestOcspCheckDescriptor();
+        checkDescriptor.mode = OcspCheckDescriptor::PROVIDED_ONLY;
+        checkDescriptor.providedOcspResponse = OcspHelper::stringToOcspResponse(scenario.ocspResponse);
+        ASSERT_NE(checkDescriptor.providedOcspResponse, nullptr);
+
+        if (testCase.accepted)
+        {
+            EXPECT_NO_THROW(manager->verifyCertificate(TslMode::BNA, x509Certificate, {CertificateType::C_HP_QES},
+                                                       checkDescriptor));
+        }
+        else
+        {
+            EXPECT_TSL_ERROR_THROW(
+                manager->verifyCertificate(TslMode::BNA, x509Certificate, {CertificateType::C_HP_QES}, checkDescriptor),
+                {TslErrorCode::WRONG_EXTENDEDKEYUSAGE},
+                HttpStatus::BadRequest);
+        }
+    }
+}
+
+
+/**
+ * RFC 5280, 4.2.1.12: key usage and extended key usage must both be consistent with the purpose. If the key usage
+ * extension of the OCSP signer is present, it must permit signing (digitalSignature or nonRepudiation), independent
+ * of id-kp-OCSPSigning being present. A missing key usage extension does not restrict the usage.
+ */
+TEST_F(TslManagerTest, ocspSignerKeyUsage)//NOLINT(readability-function-cognitive-complexity)
+{
+    const Certificate certificate = getCert(sub_ca1_ec, qes_cert1_ec);
+    X509Certificate x509Certificate = X509Certificate::createFromBase64(certificate.toBase64Der());
+    const std::string caKeyPem = resourceManager.getStringResource("test/generated_pki/sub_ca1_ec/private/ca_key.pem");
+
+    struct TestCase
+    {
+        std::string keyUsage;
+        bool accepted;
+    };
+    const std::vector<TestCase> testCases{{"critical,digitalSignature", true},
+                                          {"digitalSignature", true},
+                                          {"critical,nonRepudiation", true},
+                                          {"critical,digitalSignature,keyEncipherment", true},
+                                          {"", true},
+                                          {"critical,keyEncipherment", false},
+                                          {"keyAgreement", false},
+                                          {"critical,keyCertSign,cRLSign", false}};
+
+    for (const auto& testCase : testCases)
+    {
+        SCOPED_TRACE("keyUsage=[" + testCase.keyUsage + "]");
+        Certificate certificateCA = getCACert(sub_ca1_ec);
+        std::shared_ptr<TslManager> manager = TslTestHelper::createTslManager<TslManager>(
+            {}, {}, {{ocspUrl, {{certificate, certificateCA, MockOcsp::CertificateOcspTestMode::SUCCESS}}}});
+
+        auto scenario = createOcspResponseSignedViaIntermediateCa(certificate, certificateCA, caKeyPem,
+                                                                  "OCSPSigning", testCase.keyUsage);
+        std::weak_ptr<TslManager> mgrWeakPtr{manager};
+        manager->addPostUpdateHook([mgrWeakPtr, intermediate = scenario.intermediateCa] {
+            auto tslManager = mgrWeakPtr.lock();
+            if (! tslManager)
+                return;
+            TslTestHelper::addCaCertificateToTrustStore(intermediate, *tslManager, TslMode::BNA);
+        });
+
+        auto checkDescriptor = TslTestHelper::getDefaultTestOcspCheckDescriptor();
+        checkDescriptor.mode = OcspCheckDescriptor::PROVIDED_ONLY;
+        checkDescriptor.providedOcspResponse = OcspHelper::stringToOcspResponse(scenario.ocspResponse);
+        ASSERT_NE(checkDescriptor.providedOcspResponse, nullptr);
+
+        if (testCase.accepted)
+        {
+            EXPECT_NO_THROW(manager->verifyCertificate(TslMode::BNA, x509Certificate, {CertificateType::C_HP_QES},
+                                                       checkDescriptor));
+        }
+        else
+        {
+            EXPECT_TSL_ERROR_THROW(
+                manager->verifyCertificate(TslMode::BNA, x509Certificate, {CertificateType::C_HP_QES}, checkDescriptor),
+                {TslErrorCode::WRONG_KEYUSAGE},
+                HttpStatus::BadRequest);
+        }
+    }
+}
+
+
+/**
+ * RFC 6960, 4.2.2.2: an OCSP response may be signed directly by the CA that issued the certificate in question,
+ * in this case the CA certificate does not need to contain id-kp-OCSPSigning.
+ */
+TEST_F(TslManagerTest, ocspResponseSignedDirectlyByIssuingCa_Success)
+{
+    const Certificate certificate = getCert(sub_ca1_ec, qes_cert1_ec);
+    X509Certificate x509Certificate = X509Certificate::createFromBase64(certificate.toBase64Der());
+    Certificate certificateCA = getCACert(sub_ca1_ec);
+    ASSERT_FALSE(X509Certificate::createFromBase64(certificateCA.toBase64Der())
+                     .checkExtendedKeyUsage({ExtendedKeyUsage::ocspSign}))
+        << "precondition: the CA certificate must not contain id-kp-OCSPSigning";
+
+    const SafeString caKeyPem{std::string{resourceManager.getStringResource("test/generated_pki/sub_ca1_ec/private/ca_key.pem")}};
+    auto caKey = EllipticCurveUtils::pemToPrivatePublicKeyPair(caKeyPem);
+
+    std::shared_ptr<TslManager> manager = TslTestHelper::createTslManager<TslManager>(
+        {}, {}, {{ocspUrl, {{certificate, certificateCA, MockOcsp::CertificateOcspTestMode::SUCCESS}}}});
+
+    OcspCertidPtr certId(OCSP_cert_to_id(nullptr, certificate.toX509(), certificateCA.toX509()));
+    const MockOcsp::CertificatePair goodPair{.certificate = certificate,
+                                             .issuer = certificateCA,
+                                             .testMode = MockOcsp::CertificateOcspTestMode::SUCCESS};
+
+    auto checkDescriptor = TslTestHelper::getDefaultTestOcspCheckDescriptor();
+    checkDescriptor.mode = OcspCheckDescriptor::PROVIDED_ONLY;
+    checkDescriptor.providedOcspResponse = OcspHelper::stringToOcspResponse(
+        MockOcsp::create(certId.get(), {goodPair}, certificateCA, caKey).toDer());
+    ASSERT_NE(checkDescriptor.providedOcspResponse, nullptr);
+
+    EXPECT_NO_THROW(
+        manager->verifyCertificate(TslMode::BNA, x509Certificate, {CertificateType::C_HP_QES}, checkDescriptor));
+}
+
+
+namespace
+{
+    struct OcspSignerCertificateOptions
+    {
+        std::string keyUsage = "critical,digitalSignature";
+        long notBeforeOffset = -3600;
+        long notAfterOffset = 24L * 3600L;
+        std::optional<bool> unknownExtensionCritical = std::nullopt;
+    };
+}
+
+
+// Additional signer-validation coverage: unlike the original ERP-39756 forgery, these responders really are CA-issued.
+// Uses PROVIDED_ONLY to isolate signer validation from OCSP fallback/cache, except in the explicit cache tests.
+class BnaOcspSignerTest : public TslManagerTest
+{
+public:
+    void SetUp() override
+    {
+        TslManagerTest::SetUp();
+        ASSERT_NE(signerKey, nullptr);
+        manager = TslTestHelper::createTslManager<TslManager>(
+            {}, {}, {{ocspUrl, {{certificate, certificateCA, MockOcsp::CertificateOcspTestMode::REVOKED}}}});
+    }
+
+    Certificate makeSigner(const OcspSignerCertificateOptions& options = {})
+    {
+        Certificate signer = issueCertificate("OCSP signer regression test", signerKey, certificateCA, caKey, false);
+        auto x509 = signer.toX509();
+        const int keyUsageIndex = X509_get_ext_by_NID(x509.get(), NID_key_usage, -1);
+        OpenSslExpect(keyUsageIndex >= 0, "key usage extension missing in test certificate");
+        X509_EXTENSION_free(X509_delete_ext(x509.get(), keyUsageIndex));
+
+        X509V3_CTX ctx;
+        X509V3_set_ctx(&ctx, certificateCA.toX509().get(), x509.get(), nullptr, nullptr, 0);
+        std::unique_ptr<X509_EXTENSION, decltype(&X509_EXTENSION_free)> keyUsage(
+            X509V3_EXT_conf_nid(nullptr, &ctx, NID_key_usage, options.keyUsage.c_str()), X509_EXTENSION_free);
+        OpenSslExpect(keyUsage != nullptr && X509_add_ext(x509.get(), keyUsage.get(), -1) == 1,
+                      "can not set test key usage");
+
+        OpenSslExpect(X509_gmtime_adj(X509_getm_notBefore(x509.get()), options.notBeforeOffset) != nullptr,
+                      "can not set test notBefore");
+        OpenSslExpect(X509_gmtime_adj(X509_getm_notAfter(x509.get()), options.notAfterOffset) != nullptr,
+                      "can not set test notAfter");
+        if (options.unknownExtensionCritical.has_value())
+        {
+            // Same unknown OID and valid DER NULL value in both cases; only the critical bit differs.
+            const char* value = *options.unknownExtensionCritical ? "critical,DER:05:00" : "DER:05:00";
+            std::unique_ptr<X509_EXTENSION, decltype(&X509_EXTENSION_free)> extension(
+                X509V3_EXT_nconf(nullptr, &ctx, "1.2.3.4.5.6.7", value), X509_EXTENSION_free);
+            OpenSslExpect(extension != nullptr && X509_add_ext(x509.get(), extension.get(), -1) == 1,
+                          "can not add unknown test extension");
+        }
+        OpenSslExpect(X509_sign(x509.get(), caKey.get(), EVP_sha256()) > 0, "can not sign test responder certificate");
+        // Discard OpenSSL's cached extension data after changing the certificate.
+        return Certificate::fromBinaryDer(signer.toBinaryDer());
+    }
+
+    void checkSignerPreconditions(const Certificate& signer, bool validNow = true)
+    {
+        const auto x509Signer = X509Certificate::createFromBase64(signer.toBase64Der());
+        const auto x509Ca = X509Certificate::createFromBase64(certificateCA.toBase64Der());
+        ASSERT_TRUE(x509Signer.signatureIsValidAndWasSignedBy(x509Ca));
+        ASSERT_EQ(x509Signer.getIssuer(), x509Ca.getSubject());
+        ASSERT_EQ(x509Signer.getAuthorityKeyIdentifier(), x509Ca.getSubjectKeyIdentifier());
+        ASSERT_TRUE(x509Signer.hasExtendedKeyUsage(ExtendedKeyUsage::ocspSign));
+        ASSERT_EQ(x509Signer.checkValidityPeriod(), validNow);
+    }
+
+    OcspCheckDescriptor providedResponse(Certificate& signer)
+    {
+        const OcspCertidPtr certId(OCSP_cert_to_id(nullptr, certificate.toX509(), certificateCA.toX509()));
+        OpenSslExpect(certId != nullptr, "can not create test certificate id");
+        const MockOcsp::CertificatePair goodPair{.certificate = certificate,
+                                                 .issuer = certificateCA,
+                                                 .testMode = MockOcsp::CertificateOcspTestMode::SUCCESS};
+        auto descriptor = TslTestHelper::getDefaultTestOcspCheckDescriptor();
+        descriptor.mode = OcspCheckDescriptor::PROVIDED_ONLY;
+        descriptor.providedOcspResponse =
+            OcspHelper::stringToOcspResponse(MockOcsp::create(certId.get(), {goodPair}, signer, signerKey).toDer());
+        OpenSslExpect(descriptor.providedOcspResponse != nullptr, "can not parse test OCSP response");
+        const std::unique_ptr<OCSP_BASICRESP, decltype(&OCSP_BASICRESP_free)> basicResponse(
+            OCSP_response_get1_basic(descriptor.providedOcspResponse.get()), OCSP_BASICRESP_free);
+        OpenSslExpect(basicResponse != nullptr &&
+                          OCSP_basic_verify(basicResponse.get(), nullptr, nullptr, OCSP_NOVERIFY) == 1,
+                      "test OCSP response must have a valid signature before signer authorization is checked");
+        return descriptor;
+    }
+
+    void verify(const OcspCheckDescriptor& descriptor)
+    {
+        manager->verifyCertificate(TslMode::BNA, x509Certificate, {CertificateType::C_HP_QES}, descriptor);
+    }
+
+    void checkInvalidSignerDoesNotPoisonCache(Certificate& signer)
+    {
+        auto descriptor = providedResponse(signer);
+        descriptor.mode = OcspCheckDescriptor::PROVIDED_OR_CACHE_REQUEST_IF_INVALID;
+        // Reject the supplied 'good' response, fall back to the honest responder, and retain its REVOKED status.
+        EXPECT_THROW(verify(descriptor), TslError);
+
+        auto cachedOnly = TslTestHelper::getDefaultTestOcspCheckDescriptor();
+        cachedOnly.mode = OcspCheckDescriptor::CACHED_ONLY;
+        EXPECT_TSL_ERROR_THROW(verify(cachedOnly), {TslErrorCode::CERT_REVOKED}, HttpStatus::BadRequest);
+    }
+
+    const Certificate certificate = getCert(sub_ca1_ec, qes_cert1_ec);
+    const X509Certificate x509Certificate = X509Certificate::createFromBase64(certificate.toBase64Der());
+    Certificate certificateCA = getCACert(sub_ca1_ec);
+    shared_EVP_PKEY caKey = EllipticCurveUtils::pemToPrivatePublicKeyPair(
+        SafeString{std::string{resourceManager.getStringResource("test/generated_pki/sub_ca1_ec/private/ca_key.pem")}});
+    shared_EVP_PKEY signerKey = shared_EVP_PKEY::make(EVP_EC_gen("P-256"));
+    std::shared_ptr<TslManager> manager;
+};
+
+
+namespace
+{
+    struct OcspSignerKeyUsageCase
+    {
+        const char* name;
+        const char* keyUsage;
+        bool accepted;
+    };
+}
+
+class BnaOcspSignerKeyUsageTest : public BnaOcspSignerTest, public testing::WithParamInterface<OcspSignerKeyUsageCase>
+{
+};
+
+TEST_P(BnaOcspSignerKeyUsageTest, enforcesSigningUsage)
+{
+    const auto& testCase = GetParam();
+    auto signer = makeSigner({.keyUsage = testCase.keyUsage});
+    ASSERT_NO_FATAL_FAILURE(checkSignerPreconditions(signer));
+    const auto descriptor = providedResponse(signer);
+    if (testCase.accepted)
+    {
+        EXPECT_NO_THROW(verify(descriptor));
+    }
+    else
+    {
+        EXPECT_TSL_ERROR_THROW(verify(descriptor), {TslErrorCode::WRONG_KEYUSAGE}, HttpStatus::BadRequest);
+    }
+}
+
+// Both digitalSignature and the nonRepudiation usage of gematik OCSP signer profiles permit signatures.
+// Absence of KeyUsage is deliberately not assigned a policy here; these cases concern explicit restrictions.
+INSTANTIATE_TEST_SUITE_P(
+    KeyUsage, BnaOcspSignerKeyUsageTest,
+    testing::Values(OcspSignerKeyUsageCase{"DigitalSignature", "critical,digitalSignature", true},
+                    OcspSignerKeyUsageCase{"NonRepudiation", "critical,nonRepudiation", true},
+                    OcspSignerKeyUsageCase{"BothSigningUsages", "critical,digitalSignature,nonRepudiation", true},
+                    OcspSignerKeyUsageCase{"SigningAndEncipherment", "critical,digitalSignature,keyEncipherment", true},
+                    OcspSignerKeyUsageCase{"KeyEnciphermentOnly", "critical,keyEncipherment", false},
+                    OcspSignerKeyUsageCase{"KeyAgreementOnly", "critical,keyAgreement", false},
+                    OcspSignerKeyUsageCase{"CrlSignOnly", "critical,cRLSign", false},
+                    OcspSignerKeyUsageCase{"KeyCertSignOnly", "critical,keyCertSign", false}),
+    [](const testing::TestParamInfo<OcspSignerKeyUsageCase>& info)
+    {
+        return info.param.name;
+    });
+
+
+TEST_F(BnaOcspSignerTest, unknownCriticalSignerExtension_Rejected)
+{
+    auto signer = makeSigner({.unknownExtensionCritical = true});
+    ASSERT_NO_FATAL_FAILURE(checkSignerPreconditions(signer));
+    ASSERT_NE(X509_get_extension_flags(signer.toX509().get()) & EXFLAG_CRITICAL, 0u);
+    const auto descriptor = providedResponse(signer);
+    // The precise error code is intentionally left open for the additional validation to define.
+    EXPECT_THROW(verify(descriptor), TslError);
+}
+
+
+TEST_F(BnaOcspSignerTest, unknownNonCriticalSignerExtension_Accepted)
+{
+    auto signer = makeSigner({.unknownExtensionCritical = false});
+    ASSERT_NO_FATAL_FAILURE(checkSignerPreconditions(signer));
+    ASSERT_EQ(X509_get_extension_flags(signer.toX509().get()) & EXFLAG_CRITICAL, 0u);
+    const auto descriptor = providedResponse(signer);
+    EXPECT_NO_THROW(verify(descriptor));
+}
+
+
+TEST_F(BnaOcspSignerTest, expiredSignerCertificate_Rejected)
+{
+    auto validSigner = makeSigner();
+    ASSERT_NO_THROW(verify(providedResponse(validSigner)));
+    auto signer = makeSigner({.notBeforeOffset = -7200, .notAfterOffset = -3600});
+    ASSERT_NO_FATAL_FAILURE(checkSignerPreconditions(signer, false));
+    const auto descriptor = providedResponse(signer);
+    // lookupCaCertificate() may reject the invalid time before the explicit OCSP signer time check is reached.
+    EXPECT_THROW(verify(descriptor), TslError);
+}
+
+
+TEST_F(BnaOcspSignerTest, notYetValidSignerCertificate_Rejected)
+{
+    auto validSigner = makeSigner();
+    ASSERT_NO_THROW(verify(providedResponse(validSigner)));
+    auto signer = makeSigner({.notBeforeOffset = 3600, .notAfterOffset = 7200});
+    ASSERT_NO_FATAL_FAILURE(checkSignerPreconditions(signer, false));
+    const auto descriptor = providedResponse(signer);
+    EXPECT_THROW(verify(descriptor), TslError);
+}
+
+
+TEST_F(BnaOcspSignerTest, validSignerWithTamperedResponseSignature_Rejected)
+{
+    auto signer = makeSigner();
+    ASSERT_NO_FATAL_FAILURE(checkSignerPreconditions(signer));
+    auto descriptor = providedResponse(signer);
+    ASSERT_NO_THROW(verify(descriptor));
+
+    const std::unique_ptr<OCSP_BASICRESP, decltype(&OCSP_BASICRESP_free)> basicResponse(
+        OCSP_response_get1_basic(descriptor.providedOcspResponse.get()), OCSP_BASICRESP_free);
+    ASSERT_NE(basicResponse, nullptr);
+    const auto* signature = OCSP_resp_get0_signature(basicResponse.get());
+    ASSERT_NE(signature, nullptr);
+    ASSERT_GT(ASN1_STRING_length(signature), 0);
+    // Change only the signature bytes, not the signer certificate or the status/timestamps/CertID.
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
+    std::span<unsigned char>{const_cast<unsigned char*>(ASN1_STRING_get0_data(signature)),
+                             static_cast<size_t>(ASN1_STRING_length(signature))}
+        .front() ^= 1;
+    descriptor.providedOcspResponse =
+        OcspResponsePtr(OCSP_response_create(OCSP_RESPONSE_STATUS_SUCCESSFUL, basicResponse.get()));
+    ASSERT_NE(descriptor.providedOcspResponse, nullptr);
+    EXPECT_TSL_ERROR_THROW(verify(descriptor), {TslErrorCode::OCSP_SIGNATURE_ERROR}, HttpStatus::BadRequest);
+}
+
+
+TEST_F(BnaOcspSignerTest, signerWithNonSigningKeyUsage_DoesNotPoisonCache)
+{
+    auto signer = makeSigner({.keyUsage = "critical,keyEncipherment"});
+    ASSERT_NO_FATAL_FAILURE(checkSignerPreconditions(signer));
+    ASSERT_NO_FATAL_FAILURE(checkInvalidSignerDoesNotPoisonCache(signer));
+}
+
+
+TEST_F(BnaOcspSignerTest, signerWithUnknownCriticalExtension_DoesNotPoisonCache)
+{
+    auto signer = makeSigner({.unknownExtensionCritical = true});
+    ASSERT_NO_FATAL_FAILURE(checkSignerPreconditions(signer));
+    ASSERT_NO_FATAL_FAILURE(checkInvalidSignerDoesNotPoisonCache(signer));
 }
 
 
@@ -1353,7 +2175,8 @@ TEST_F(TslManagerTest, requestOnInvalidResponse)//NOLINT(readability-function-co
         }
         auto certPairInvalid = certPairValid;
         certPairInvalid.testMode = testMode;
-        auto response = MockOcsp::create(certId.get(), {certPairInvalid}, ocspCert, ocspKey).toDer();
+        auto response =
+            MockOcsp::createWithDelegatedResponder(certId.get(), {certPairInvalid}, ocspCert, ocspKey).toDer();
         checkDescriptor.providedOcspResponse = OcspHelper::stringToOcspResponse(response);
         ASSERT_NE(checkDescriptor.providedOcspResponse, nullptr);
 
@@ -1369,7 +2192,8 @@ TEST_F(TslManagerTest, requestOnInvalidResponse)//NOLINT(readability-function-co
     {
         auto certPairInvalid = certPairValid;
         certPairInvalid.testMode = MockOcsp::CertificateOcspTestMode::REVOKED;
-        auto response = MockOcsp::create(certId.get(), {certPairInvalid}, ocspCert, ocspKey).toDer();
+        auto response =
+            MockOcsp::createWithDelegatedResponder(certId.get(), {certPairInvalid}, ocspCert, ocspKey).toDer();
         checkDescriptor.providedOcspResponse = OcspHelper::stringToOcspResponse(response);
         EXPECT_THROW(
             manager->verifyCertificate(TslMode::BNA, x509Certificate, {CertificateType::C_HP_QES}, checkDescriptor),

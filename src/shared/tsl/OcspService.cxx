@@ -145,39 +145,100 @@ namespace
     }
 
 
-    bool isSignerInTsl (
-            X509* signer,
-            const TrustStore& trustStore,
-            const std::optional<std::vector<X509Certificate>>& ocspSignerCertificates)
+    /**
+     * Checks that a signer certificate, which was only matched to a CA of the BNetzA-VL by public data
+     * (issuer DN and AuthorityKeyIdentifier), is really a valid OCSP responder certificate of this CA:
+     *  - it was cryptographically signed by the CA (DN and AKI can be copied by anybody)
+     *  - it is explicitly allowed to sign OCSP responses (id-kp-OCSPSigning),
+     *  - its key usage extension, if present, permits signing (digitalSignature or nonRepudiation),
+     *  - it has no critical extension that is not understood (RFC 5280, 4.2),
+     *  - it is currently valid.
+     *
+     * If the signer is the CA that issued the checked certificate (`signerIsIssuerOfCertificate`),
+     * the first four checks are not necessary, because the CA is always allowed to sign OCSP responses for its own
+     * certificates.
+     *
+     * @throws TslError if one of the checks fails
+     */
+    void checkBnaOcspSignerCertificate(const X509Certificate& signer, const X509Certificate& ca,
+                                       const TrustStore& trustStore, bool signerIsIssuerOfCertificate)
+    {
+        if (! signerIsIssuerOfCertificate)
+        {
+            TslExpect6(signer.signatureIsValidAndWasSignedBy(ca),
+                       "OCSP signer certificate was not signed by the CA found in the BNetzA-VL.", OCSP_SIGNATURE_ERROR,
+                       TslMode::BNA, trustStore.getIdOfTslInUse(), trustStore.getSequenceNumberOfTslInUse());
+            // RFC 6960, 4.2.2.2: the signer must include id-kp-OCSPSigning, further usages are permitted
+            TslExpect6(signer.hasExtendedKeyUsage(ExtendedKeyUsage::ocspSign),
+                       "OCSP signer certificate does not have the OCSPSigning extended key usage.",
+                       WRONG_EXTENDEDKEYUSAGE, TslMode::BNA, trustStore.getIdOfTslInUse(),
+                       trustStore.getSequenceNumberOfTslInUse());
+            // RFC 5280, 4.2.1.12: key usage and extended key usage are processed independently, a present key usage
+            // extension must permit signing as well
+            TslExpect6(signer.permitsAnyKeyUsage({KeyUsage::digitalSignature, KeyUsage::nonRepudiation}),
+                       "OCSP signer certificate has a key usage that does not permit signing.", WRONG_KEYUSAGE,
+                       TslMode::BNA, trustStore.getIdOfTslInUse(), trustStore.getSequenceNumberOfTslInUse());
+            // RFC 5280, 4.2: a certificate with an unrecognized critical extension must be rejected
+            TslExpect6(signer.checkCritical({NID_key_usage, NID_basic_constraints, NID_ext_key_usage}),
+                       "OCSP signer certificate has an unexpected critical extension.", CERT_TYPE_MISMATCH,
+                       TslMode::BNA, trustStore.getIdOfTslInUse(), trustStore.getSequenceNumberOfTslInUse());
+        }
+
+        TslExpect6(signer.checkValidityPeriod(), "OCSP signer certificate is not valid at the current time.",
+                   CERTIFICATE_NOT_VALID_TIME, TslMode::BNA, trustStore.getIdOfTslInUse(),
+                   trustStore.getSequenceNumberOfTslInUse());
+    }
+
+
+    /**
+     * Decides whether the signer of an OCSP response is trusted to sign the response for `certificate`:
+     *  - it is one of the explicitly provided `ocspSignerCertificates`, or
+     *  - TSL mode: it is an OCSP responder listed in the TSL, or
+     *  - BNA mode: it is the CA that issued `certificate`, or a certificate issued by a CA of the BNetzA-VL
+     *    (see checkBnaOcspSignerCertificate()).
+     *
+     * @return false if the signer is not trusted by any of the above.
+     * @throws TslError if the signer was matched in BNA mode but is not valid as OCSP signer.
+     */
+    bool isTrustedOcspSigner(X509* signer, const X509Certificate& certificate, const TrustStore& trustStore,
+                             const std::optional<std::vector<X509Certificate>>& ocspSignerCertificates)
     {
         if (ocspSignerCertificates.has_value())
         {
-            for (const auto& certificate : ocspSignerCertificates.value())
+            for (const auto& ocspSignerCertificate : ocspSignerCertificates.value())
             {
-                if (X509_cmp(signer, certificate.getX509ConstPtr()) == 0)
+                if (X509_cmp(signer, ocspSignerCertificate.getX509ConstPtr()) == 0)
                 {
                     return true;
                 }
             }
         }
 
-        if (trustStore.isOcspResponderInTsl(signer))
+        if (trustStore.getTslMode() == TslMode::TSL && trustStore.isOcspResponderInTsl(signer))
         {
             return true;
         }
 
         if (trustStore.getTslMode() == TslMode::BNA)
         {
-            // in case of QES Certificate the OCSP Response can be signed by other CAs
-            std::optional<TrustStore::CaInfo> caInfo =
-                trustStore.lookupCaCertificate(X509Certificate::createFromX509Pointer(signer));
+            const X509Certificate signerCertificate = X509Certificate::createFromX509Pointer(signer);
+            std::optional<TrustStore::CaInfo> caInfo = trustStore.lookupCaCertificate(certificate);
+            const bool ocspSignerIsIssuerOfCertificate =
+                caInfo.has_value() && caInfo->certificate.hasX509Ptr() && caInfo->certificate == signerCertificate;
+
+            if (! ocspSignerIsIssuerOfCertificate)
+            {
+                // in case of QES Certificate the OCSP Response can be signed by other CAs
+                caInfo = trustStore.lookupCaCertificate(signerCertificate);
+            }
+
             if (caInfo.has_value() && caInfo->certificate.hasX509Ptr())
             {
-                TslExpect6(caInfo->accepted,
-                           "OCSP-Issuer CA is revoked in BNetzA-VL.",
-                           CA_CERTIFICATE_REVOKED_IN_BNETZA_VL,
-                           TslMode::BNA,
-                           trustStore.getIdOfTslInUse(),
+                checkBnaOcspSignerCertificate(signerCertificate, caInfo->certificate, trustStore,
+                                              ocspSignerIsIssuerOfCertificate);
+
+                TslExpect6(caInfo->accepted, "OCSP-Issuer CA is revoked in BNetzA-VL.",
+                           CA_CERTIFICATE_REVOKED_IN_BNETZA_VL, TslMode::BNA, trustStore.getIdOfTslInUse(),
                            trustStore.getSequenceNumberOfTslInUse());
 
                 return true;
@@ -417,7 +478,7 @@ namespace
                       TslErrorCode::OCSP_SIGNATURE_ERROR,
                       trustStore.getTslMode());
 
-            TslExpect4(isSignerInTsl(signer, trustStore, ocspSignerCertificates),
+            TslExpect4(isTrustedOcspSigner(signer, certificate, trustStore, ocspSignerCertificates),
                        "OCSP Signer cert not found in TrustServiceStatusList",
                        TslErrorCode::OCSP_CERT_MISSING,
                        trustStore.getTslMode());

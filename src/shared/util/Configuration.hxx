@@ -14,6 +14,7 @@
 #include "shared/model/ProfileType.hxx"
 #include "shared/network/client/ProxyParameters.hxx"
 #include "shared/util/Environment.hxx"
+#include "shared/util/erp-rapidjson-config.hxx"
 #include "shared/util/ExceptionWrapper.hxx"
 #include "shared/util/SafeString.hxx"
 #include "shared/validation/SchemaType.hxx"

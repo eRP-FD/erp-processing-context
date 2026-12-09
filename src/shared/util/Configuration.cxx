@@ -13,6 +13,7 @@
 #include "shared/ErpConstants.hxx"
 #include "shared/model/Timestamp.hxx"
 #include "shared/util/Environment.hxx"
+#include "shared/util/erp-rapidjson-config.hxx"
 #include "shared/util/Expect.hxx"
 #include "shared/util/FileHelper.hxx"
 #include "shared/util/GLog.hxx"
@@ -28,10 +29,6 @@
 #include <unordered_set>
 
 
-// Compile the rapidjson assert so that it calls Expects() and will throw an exception instead of just aborting (crashing)
-// the application.
-#undef RAPIDJSON_ASSERT
-#define RAPIDJSON_ASSERT(x) Expect(x, "rapidjson error")
 #include <boost/algorithm/string/predicate.hpp>
 #include <rapidjson/error/en.h>
 #include <rapidjson/pointer.h>

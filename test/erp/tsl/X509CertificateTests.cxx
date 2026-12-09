@@ -15,6 +15,7 @@
 #include "test/erp/pc/CFdSigErpTestHelper.hxx"
 
 #include <gtest/gtest.h>
+#include <openssl/x509v3.h>
 #include <test_config.h>
 #include <string>
 #include <vector>
@@ -370,6 +371,80 @@ TEST_F(X509CertificateTests, ExtendedKeyUsageContansSSLClient)
 TEST_F(X509CertificateTests, ExtendedKeyUsageIsEmpty)
 {
     EXPECT_TRUE(certificate.checkExtendedKeyUsage({}));
+}
+
+namespace
+{
+    /// Creates a self signed certificate, `extendedKeyUsage` is the value of the extended key usage extension,
+    /// the extension is omitted if it is empty.
+    X509Certificate createCertificateWithExtendedKeyUsage(const std::string& extendedKeyUsage)
+    {
+        auto key = shared_EVP_PKEY::make(EVP_EC_gen("P-256"));
+        EXPECT_NE(key, nullptr);
+        shared_X509 x509 = shared_X509::make(X509_new());
+        X509_set_version(x509.get(), 2);
+        ASN1_INTEGER_set(X509_get_serialNumber(x509.get()), 1);
+        X509_gmtime_adj(X509_getm_notBefore(x509.get()), -3600);
+        X509_gmtime_adj(X509_getm_notAfter(x509.get()), 3600);
+        X509_set_pubkey(x509.get(), key.get());
+        X509_NAME* name = X509_get_subject_name(x509.get());
+        X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char*>("test"), -1, -1, 0);
+        X509_set_issuer_name(x509.get(), name);
+        if (!extendedKeyUsage.empty())
+        {
+            X509V3_CTX ctx;
+            X509V3_set_ctx_nodb(&ctx);
+            X509V3_set_ctx(&ctx, x509.get(), x509.get(), nullptr, nullptr, 0);
+            std::unique_ptr<X509_EXTENSION, decltype(&X509_EXTENSION_free)> extension(
+                X509V3_EXT_conf_nid(nullptr, &ctx, NID_ext_key_usage, extendedKeyUsage.c_str()), X509_EXTENSION_free);
+            EXPECT_NE(extension, nullptr);
+            EXPECT_EQ(1, X509_add_ext(x509.get(), extension.get(), -1));
+        }
+        EXPECT_GT(X509_sign(x509.get(), key.get(), EVP_sha256()), 0);
+        return X509Certificate::createFromBase64(Certificate(std::move(x509)).toBase64Der());
+    }
+}
+
+TEST_F(X509CertificateTests, HasExtendedKeyUsage)
+{
+    EXPECT_TRUE(createCertificateWithExtendedKeyUsage("OCSPSigning").hasExtendedKeyUsage(ExtendedKeyUsage::ocspSign));
+}
+
+TEST_F(X509CertificateTests, HasExtendedKeyUsagePermitsFurtherUsages)
+{
+    const auto cert = createCertificateWithExtendedKeyUsage("OCSPSigning,clientAuth");
+    EXPECT_TRUE(cert.hasExtendedKeyUsage(ExtendedKeyUsage::ocspSign));
+    EXPECT_TRUE(cert.hasExtendedKeyUsage(ExtendedKeyUsage::sslClient));
+    // checkExtendedKeyUsage() requires all usages to be in the list
+    EXPECT_FALSE(cert.checkExtendedKeyUsage({ExtendedKeyUsage::ocspSign}));
+}
+
+TEST_F(X509CertificateTests, HasExtendedKeyUsageWithOtherUsageOnly)
+{
+    EXPECT_FALSE(createCertificateWithExtendedKeyUsage("clientAuth").hasExtendedKeyUsage(ExtendedKeyUsage::ocspSign));
+}
+
+TEST_F(X509CertificateTests, HasExtendedKeyUsageWithoutExtension)
+{
+    EXPECT_FALSE(createCertificateWithExtendedKeyUsage("").hasExtendedKeyUsage(ExtendedKeyUsage::ocspSign));
+}
+
+TEST_F(X509CertificateTests, HasExtendedKeyUsageWithAnyExtendedKeyUsage)
+{
+    EXPECT_FALSE(createCertificateWithExtendedKeyUsage("anyExtendedKeyUsage").hasExtendedKeyUsage(ExtendedKeyUsage::ocspSign));
+}
+
+TEST_F(X509CertificateTests, HasExtendedKeyUsageWithUnknownUsageOnly)
+{
+    const auto cert = createCertificateWithExtendedKeyUsage("1.2.3.4");
+    EXPECT_FALSE(cert.hasExtendedKeyUsage(ExtendedKeyUsage::ocspSign));
+    // checkExtendedKeyUsage() accepts such a certificate for any list, hasExtendedKeyUsage() must not
+    EXPECT_TRUE(cert.checkExtendedKeyUsage({ExtendedKeyUsage::ocspSign}));
+}
+
+TEST_F(X509CertificateTests, HasExtendedKeyUsageWithOcspSigningAndUnknownUsage)
+{
+    EXPECT_TRUE(createCertificateWithExtendedKeyUsage("OCSPSigning,1.2.3.4").hasExtendedKeyUsage(ExtendedKeyUsage::ocspSign));
 }
 
 

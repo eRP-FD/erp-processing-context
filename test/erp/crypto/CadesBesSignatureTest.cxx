@@ -382,6 +382,24 @@ TEST_F(CadesBesSignatureTest, missingCertificateAttributesDetected)
 }
 
 
+namespace
+{
+    /**
+     * The CA of the QES-G0 certificate is not part of the generated test PKI, so there is no delegated OCSP responder
+     * of this CA. The OCSP response is signed by the delegated OCSP responder of the generated sub_ca1_ec instead,
+     * which is an accepted signer, as sub_ca1_ec is a CA of the BNetzA-VL.
+     */
+    MockOcsp::CertificatePair qesG0CertificatePair(const Certificate& cert, const Certificate& certCA)
+    {
+        return {.certificate = cert,
+                .issuer = certCA,
+                .testMode = MockOcsp::CertificateOcspTestMode::SUCCESS,
+                .responderCertificate = TslTestHelper::getSubCa1OcspResponderCertificate(),
+                .responderPrivateKey = TslTestHelper::getSubCa1OcspResponderPrivateKey()};
+    }
+}
+
+
 TEST_F(CadesBesSignatureTest, validateQesG0NoOcspProxy)
 {
     std::string_view myText = "The text to be signed";
@@ -399,8 +417,7 @@ TEST_F(CadesBesSignatureTest, validateQesG0NoOcspProxy)
         {},
         {},
         {
-            {"http://ocsp.test.ibm.de/",
-             {{cert, certCA, MockOcsp::CertificateOcspTestMode::SUCCESS}}}});
+            {"http://ocsp.test.ibm.de/", {qesG0CertificatePair(cert, certCA)}}});
     std::weak_ptr<TslManager> mgrWeakPtr{manager};
     manager->addPostUpdateHook([mgrWeakPtr, certCA] {
         auto tslManager = mgrWeakPtr.lock();
@@ -445,8 +462,7 @@ TEST_F(CadesBesSignatureTest, validateQesG0WithOcspProxy)
         {},
         {},
         {
-            {ocspProxyUrl + ocspUrlFromCert,
-                {{cert, certCA, MockOcsp::CertificateOcspTestMode::SUCCESS}}}});
+            {ocspProxyUrl + ocspUrlFromCert, {qesG0CertificatePair(cert, certCA)}}});
     std::weak_ptr<TslManager> mgrWeakPtr{manager};
     manager->addPostUpdateHook([mgrWeakPtr, certCA] {
         auto tslManager = mgrWeakPtr.lock();
